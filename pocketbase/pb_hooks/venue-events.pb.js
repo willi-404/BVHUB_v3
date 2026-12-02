@@ -206,7 +206,31 @@ routerAdd(
       throw new ApiError(409, "Aktiver Veranstaltungsort erforderlich", {});
     const changes = {};
     Object.keys(data).forEach((key) => { const old = key === "venue" ? record.getString(key) : key === "published" ? record.getBool(key) : ["capacity", "guestFeeCents"].includes(key) ? record.getInt(key) : record.getString(key); const equal = ["start", "end", "abmeldefrist"].includes(key) ? Date.parse(old) === Date.parse(data[key]) : old === data[key]; if (!equal) changes[key] = { old, new: data[key] }; });
-    $app.runInTransaction((txApp) => { const txRecord = txApp.findRecordById("events", record.id); Object.keys(data).forEach((key) => txRecord.set(key, data[key])); if (data.published && !txRecord.getString("firstPublishedAt")) txRecord.set("firstPublishedAt", service.nowIso()); txApp.save(txRecord); service.appendChangelog(txApp, txRecord, e.auth, changes); });
+    const notificationIds = [];
+    $app.runInTransaction((txApp) => {
+      const txActor = service.userRecord(txApp, e.auth.id);
+      if (!txActor.getBool("active") || !txActor.getBool("verified") || !["ADMIN", "SUPER_ADMIN"].includes(txActor.getString("role"))) throw new ForbiddenError("Verwaltungszugriff nicht erlaubt");
+      const txRecord = txApp.findRecordById("events", record.id);
+      if (txRecord.getString("updated") !== record.getString("updated")) throw new ApiError(409, "Event wurde geändert", {});
+      const txVenue = service.venue(txApp, data.venue);
+      if (data.published && (!txVenue.getBool("active") || !txVenue.getString("checkoutRegion"))) throw new ApiError(409, "Aktiver Veranstaltungsort erforderlich", {});
+      const previousCapacity = txRecord.getInt("capacity");
+      Object.keys(data).forEach((key) => txRecord.set(key, data[key]));
+      if (data.published && !txRecord.getString("firstPublishedAt")) txRecord.set("firstPublishedAt", service.nowIso());
+      txApp.save(txRecord);
+      if (data.capacity > previousCapacity && data.published && ["MEMBERS_ONLY", "OPEN_TO_ALL"].includes(data.status) && Date.parse(data.end) > Date.now()) {
+        const registrations = require(`${__hooks}/event-registration-service.js`);
+        const now = service.nowIso();
+        let promoted = false;
+        while (service.registrationCount(txApp, txRecord.id) < data.capacity && registrations.waitingRegistrations(txApp, txRecord).length) {
+          registrations.promoteNextWaiting(txApp, txRecord, now, notificationIds, false);
+          promoted = true;
+        }
+        if (promoted) registrations.notifyWaitingPositions(txApp, txRecord, service.venue(txApp, txRecord.getString("venue")), now, notificationIds);
+      }
+      service.appendChangelog(txApp, txRecord, txActor, changes);
+    });
+    require(`${__hooks}/event-registration-service.js`).deliverNotifications($app, notificationIds);
     return e.json(200, service.eventDto($app, service.event($app, record.id)));
   },
   $apis.requireAuth("users"),

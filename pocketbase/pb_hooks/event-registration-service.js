@@ -39,7 +39,14 @@ function setStatus(record, status, now, waiting) {
   else record.set("cancelledAt", now);
 }
 
-function promoteNextWaiting(app, event, now, deliveryIds) {
+function notifyWaitingPositions(app, event, venue, now, deliveryIds) {
+  waitingRegistrations(app, event).forEach((registration, index) => {
+    const waitingUser = app.findRecordById("users", registration.getString("user"));
+    queueNotification(app, registration, waitingUser, event, venue, "EVENT_WAITING_LIST_POSITION_CHANGED", now, { position: index + 1 }, deliveryIds);
+  });
+}
+
+function promoteNextWaiting(app, event, now, deliveryIds, notifyPositions = true) {
   const waiting = waitingRegistrations(app, event)[0] || null;
   if (!waiting) return null;
   const user = app.findRecordById("users", waiting.getString("user"));
@@ -47,10 +54,7 @@ function promoteNextWaiting(app, event, now, deliveryIds) {
   setStatus(waiting, "REGISTERED", now); app.save(waiting);
   require(`${__hooks}/payment-service.js`).ensurePaymentForRegistration(app, waiting, user, event);
   queueNotification(app, waiting, user, event, venue, "EVENT_WAITING_LIST_PROMOTED", now, {}, deliveryIds);
-  waitingRegistrations(app, event).forEach((registration, index) => {
-    const waitingUser = app.findRecordById("users", registration.getString("user"));
-    queueNotification(app, registration, waitingUser, event, venue, "EVENT_WAITING_LIST_POSITION_CHANGED", now, { position: index + 1 }, deliveryIds);
-  });
+  if (notifyPositions) notifyWaitingPositions(app, event, venue, now, deliveryIds);
   return waiting;
 }
 
@@ -71,4 +75,4 @@ function deliverNotifications(app, ids) {
   ids.forEach((id) => service.deliver(app, id));
 }
 
-module.exports = { registrationFor, registrationDto, registrationPayload, queueNotification, setStatus, waitingRegistrations, promoteNextWaiting, cancelRegistration, deliverNotifications };
+module.exports = { registrationFor, registrationDto, registrationPayload, queueNotification, setStatus, waitingRegistrations, notifyWaitingPositions, promoteNextWaiting, cancelRegistration, deliverNotifications };
