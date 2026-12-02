@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
+import { useQueryClient } from "@tanstack/react-query"
 import { ArrowLeft, ClipboardList, Trash2 } from "lucide-react"
 import { type Member, groupConfig, initials } from "../types/view"
 import { Button } from "../../../app/components/ui/button"
@@ -22,6 +23,7 @@ import { formatLocaleDateTime } from "../../../i18n"
 import { formatMoney } from "../../payments/paymentUtils"
 import UserAvatar from "../../profile/components/UserAvatar"
 import type { AdminMemberDetails } from "../../memberCardScanner/types"
+import { eventKeys, memberKeys } from "../../../lib/queryKeys"
 
 function Icon({
   d,
@@ -157,6 +159,8 @@ export function MemberDetailPopup({
   readOnly?: boolean
 }) {
   const { t, locale } = useI18n()
+  const queryClient = useQueryClient()
+  const groupSaveKey = useRef("")
   const cfg = groupConfig[member.gruppe]
   const initialRole = member.role ?? "GUEST"
   const { data: currentUser } = useAuthUser()
@@ -217,14 +221,26 @@ export function MemberDetailPopup({
       .catch(() => setMessage(t("admin.groups.loadError")))
   }, [canManageGroups, t])
   async function saveGroups() {
+    if (saving) return
     setSaving(true)
     setMessage(null)
     try {
-      await saveMemberGroups(member.id, groups.map((group) => group.id))
+      groupSaveKey.current ||= crypto.randomUUID()
+      await saveMemberGroups(member.id, groups.map((group) => group.id), (member.groups ?? []).map((group) => group.id), groupSaveKey.current)
+      groupSaveKey.current = ""
       await onReload?.()
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: memberKeys.all }),
+        queryClient.invalidateQueries({ queryKey: eventKeys.all }),
+      ])
       setMessage(t("admin.groups.saved"))
-    } catch (_) {
-      setMessage(t("admin.groups.saveError"))
+    } catch (error) {
+      const code = (error as { response?: { data?: { code?: string } } })?.response?.data?.code
+      if (code === "GROUPS_STALE") {
+        groupSaveKey.current = ""
+        await onReload?.()
+      }
+      setMessage(t(code === "GROUPS_STALE" ? "admin.groups.stale" : "admin.groups.saveError"))
     } finally {
       setSaving(false)
     }
@@ -510,7 +526,8 @@ export function MemberDetailPopup({
                             >
                               <Checkbox
                                 checked={checked}
-                                onChange={() =>
+                                onChange={() => {
+                                  groupSaveKey.current = ""
                                   setGroups((current) =>
                                     checked
                                       ? current.filter(
@@ -526,7 +543,7 @@ export function MemberDetailPopup({
                                           },
                                         ],
                                   )
-                                }
+                                }}
                               />
                               {group.name}
                             </label>

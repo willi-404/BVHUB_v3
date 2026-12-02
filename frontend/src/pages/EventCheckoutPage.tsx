@@ -12,6 +12,8 @@ export default function EventCheckoutPage() {
   const { t } = useI18n()
   const event = useEvent(eventId)
   const mutation = useRegisterEvent()
+  const blacklisted = event.data?.registrationBlockedReason === "USER_BLACKLISTED"
+  const mutationBlacklisted = (mutation.error as { response?: { data?: { code?: string } } } | null)?.response?.data?.code === "USER_BLACKLISTED"
   if (event.isPending)
     return (
       <div className="px-4 py-6">
@@ -77,7 +79,12 @@ export default function EventCheckoutPage() {
           )}
           {mutation.isError && (
             <p role="alert" className="mt-4 text-sm text-red-700">
-              {t("events.registrationError")}
+              {t(mutationBlacklisted ? "events.registrationReason.blacklisted" : "events.registrationError")}
+            </p>
+          )}
+          {blacklisted && !mutation.isError && (
+            <p role="alert" className="mt-4 text-sm text-red-700">
+              {t("events.registrationReason.blacklisted")}
             </p>
           )}
           <div className="mobile-cta mt-8">

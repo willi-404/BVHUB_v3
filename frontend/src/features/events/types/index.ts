@@ -26,6 +26,7 @@ export interface EventRecord {
   spotsLeft: number
   myRegistrationStatus: "REGISTERED" | "WAITING" | "CANCELLED" | null
   canRegister: boolean
+  registrationBlockedReason?: "USER_BLACKLISTED" | null
   canCancel: boolean
   published: boolean
   firstPublishedAt: string | null
