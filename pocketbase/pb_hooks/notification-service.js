@@ -49,6 +49,7 @@ function parsePayload(entry) {
 
 function subjectFor(kind) {
   return ({
+    BLACKLIST_ADDED: "Einschränkung der Veranstaltungsanmeldung",
     ROLE_UPGRADE_BOARD_SUMMARY: "Mitgliedschaft: erlassene Gastgebühren",
     EVENT_REGISTRATION_CONFIRMED: "Anmeldung bestätigt",
     EVENT_REGISTRATION_CANCELLED: "Anmeldung storniert",
@@ -75,6 +76,11 @@ function copyFor(kind) {
 }
 
 function renderHtml(kind, payload) {
+  if (kind === "BLACKLIST_ADDED") {
+    const rows = (Array.isArray(payload.items) ? payload.items : []).map((item) => `<li>${escapeHtml(item.eventTitle)} (${escapeHtml(formatDate(item.eventStart))}): von der Warteliste abgemeldet</li>`).join("");
+    const waiting = rows ? `<p>Die folgenden Wartelistenplätze wurden aufgehoben:</p><ul>${rows}</ul>` : "<p>Es bestanden keine Wartelistenplätze.</p>";
+    return `<h1>${escapeHtml(subjectFor(kind))}</h1><p>Sehr geehrte Damen und Herren,</p><p>für ${escapeHtml(payload.displayName)} wurde am ${escapeHtml(formatDate(payload.changedAt))} um ${escapeHtml(formatTime(payload.changedAt))} (Europe/Berlin) die Gruppe Blacklist eingetragen. Neue Veranstaltungsanmeldungen und neue Wartelistenplätze sind damit nicht möglich. Bereits bestätigte Teilnahmen und die zugehörigen Zahlungen bleiben bestehen; eine Abmeldung nach den geltenden Regeln bleibt möglich.</p>${waiting}<p>Mit freundlichen Grüßen<br>bvHub</p>`;
+  }
   if (kind === "ROLE_UPGRADE_BOARD_SUMMARY") {
     const rows = (Array.isArray(payload.items) ? payload.items : []).map((item) => `<tr><td>${escapeHtml(item.eventTitle)}<br>${escapeHtml(formatDate(item.eventStart))}</td><td>${escapeHtml(formatDate(item.registeredAt))} ${escapeHtml(formatTime(item.registeredAt))}</td><td>${escapeHtml(item.originalAmountCents)} Cent / ${escapeHtml(item.originalStatus)}</td><td>${item.waived ? "0 Cent / PAID (Mitgliedschaft)" : "Unverändert (bereits bezahlt)"}</td></tr>`).join("");
     return `<h1>Mitgliedschaft: erlassene Gastgebühren</h1><p>Mitglied: ${escapeHtml(payload.displayName)} (${escapeHtml(payload.userId)})</p><p>Rolle: ${escapeHtml(payload.previousRole)} → ${escapeHtml(payload.role)}. Bearbeitet von ${escapeHtml(payload.administratorName)} (${escapeHtml(payload.administratorId)}) am ${escapeHtml(formatDate(payload.changedAt))} um ${escapeHtml(formatTime(payload.changedAt))} Uhr.</p><p>Vorgang: ${escapeHtml(payload.operationId)}. Monat: ${escapeHtml(payload.month)} (Europe/Berlin, nach Veranstaltungsdatum). Erlassen: ${escapeHtml(payload.waivedCount)} Zahlung(en), ${escapeHtml(payload.waivedAmountCents)} Cent.</p><table border="1" cellpadding="6" cellspacing="0"><thead><tr><th>Veranstaltung</th><th>Anmeldung</th><th>Vorher</th><th>Nachher</th></tr></thead><tbody>${rows}</tbody></table>`;
@@ -95,12 +101,16 @@ function send(entry) {
   const payload = parsePayload(entry);
   const meta = $app.settings().meta;
   const recipient = entry.getString("recipient");
-  const message = new MailerMessage({ from: { address: meta.senderAddress, name: meta.senderName }, to: [{ address: recipient }], subject: `bvHub · ${subjectFor(entry.getString("kind"))}`, html: renderHtml(entry.getString("kind"), payload) });
+  const kind = entry.getString("kind");
+  const bcc = kind === "BLACKLIST_ADDED" ? [{ address: entry.getString("bccRecipient") }] : [];
+  if (kind === "BLACKLIST_ADDED" && (!bcc[0].address || recipient !== "vorstand@bv-erlangen2025.de")) throw new Error("Invalid Blacklist notification recipients");
+  const message = new MailerMessage({ from: { address: meta.senderAddress, name: meta.senderName }, to: [{ address: recipient }], bcc, subject: `bvHub · ${subjectFor(kind)}`, html: renderHtml(kind, payload) });
   $app.newMailClient().send(message);
 }
 
 function deliverBoard(app, id) {
-  const kind = "ROLE_UPGRADE_BOARD_SUMMARY";
+  const kind = app.findRecordById("notification_outbox", id).getString("kind");
+  if (!["ROLE_UPGRADE_BOARD_SUMMARY", "BLACKLIST_ADDED"].includes(kind)) return;
   const now = new Date();
   const lease = $security.randomStringWithAlphabet(24, "abcdefghijklmnopqrstuvwxyz0123456789");
   const stale = new Date(now.getTime() - 10 * 60 * 1000).toISOString();

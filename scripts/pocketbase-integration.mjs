@@ -7,9 +7,14 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const dashboardTime = require("../pocketbase/pb_hooks/dashboard-statistics-service.js");
 const paymentService = require("../pocketbase/pb_hooks/payment-service.js");
+const notificationService = require("../pocketbase/pb_hooks/notification-service.js");
 const announcementService = require("../pocketbase/pb_hooks/announcement-service.js");
 globalThis.__hooks = new URL("../pocketbase/pb_hooks", import.meta.url).pathname;
 const membershipUpgrade = require("../pocketbase/pb_hooks/membership-upgrade-service.js");
+const escapedBlacklistMail = notificationService.renderHtml("BLACKLIST_ADDED", { displayName: "<script>alert(1)</script>", changedAt: "2026-12-01T12:00:00.000Z", items: [{ eventTitle: "<b>Unsafe</b>", eventStart: "2099-07-01T16:00:00.000Z" }] });
+assert.match(escapedBlacklistMail, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+assert.match(escapedBlacklistMail, /&lt;b&gt;Unsafe&lt;\/b&gt;/);
+assert.doesNotMatch(escapedBlacklistMail, /<script>|<b>Unsafe<\/b>/);
 assert.deepEqual(membershipUpgrade.monthAt(new Date("2026-12-31T23:30:00.000Z")), { key: "2027-01", start: "2026-12-31T23:00:00.000Z", end: "2027-01-31T23:00:00.000Z" }, "Berlin month changes before UTC month on New Year's Eve");
 assert.deepEqual(membershipUpgrade.monthAt(new Date("2024-03-15T12:00:00.000Z")), { key: "2024-03", start: "2024-02-29T23:00:00.000Z", end: "2024-03-31T22:00:00.000Z" }, "leap year and spring DST define left-closed right-open month");
 assert.deepEqual(membershipUpgrade.monthAt(new Date("2024-10-27T01:30:00.000Z")), { key: "2024-10", start: "2024-09-30T22:00:00.000Z", end: "2024-10-31T23:00:00.000Z" }, "autumn DST preserves October month bounds");
@@ -200,11 +205,13 @@ expectStatus(await request("PATCH", "/api/settings", {
 }), 200, "isolate registration rate limit test");
 
 const smtpMessages = [];
+const smtpEnvelopes = [];
 const smtpServer = net.createServer((socket) => {
   socket.setEncoding("utf8");
   let smtpBuffer = "";
   let smtpDataMode = false;
   let smtpMessage = "";
+  let recipients = [];
   socket.write("220 bvhub-integration.test ESMTP\r\n");
   socket.on("data", (chunk) => {
     smtpBuffer += chunk;
@@ -214,6 +221,8 @@ const smtpServer = net.createServer((socket) => {
       if (smtpDataMode) {
         if (line === ".") {
           smtpMessages.push(smtpMessage);
+          smtpEnvelopes.push(recipients);
+          recipients = [];
           smtpMessage = "";
           smtpDataMode = false;
           socket.write("250 2.0.0 Accepted\r\n");
@@ -223,6 +232,7 @@ const smtpServer = net.createServer((socket) => {
         continue;
       }
       const command = line.toUpperCase();
+      if (command.startsWith("RCPT TO:")) recipients.push(line.slice(8).replace(/[<>]/g, "").trim().toLowerCase());
       if (command.startsWith("DATA")) socket.write("354 End data with <CRLF>.<CRLF>\r\n");
       else if (command.startsWith("QUIT")) socket.write("221 2.0.0 Bye\r\n");
       else if (command.startsWith("EHLO") || command.startsWith("HELO")) socket.write("250-bvhub-integration.test\r\n250 OK\r\n");
@@ -1365,7 +1375,7 @@ expectStatus(await request("PATCH", `/api/bvhub/admin/users/${roleSessionTarget.
 assert.notEqual((await request("POST", "/api/collections/users/auth-refresh", { token: roleSession.token })).status, 200, "role change invalidates existing target sessions");
 
 const managementGroups = expectStatus(await request("GET", "/api/bvhub/admin/groups", { token: adminLogin.token }), 200, "admin reads canonical groups");
-assert.deepEqual(managementGroups.groups.map((group) => group.name).sort(), ["Guest", "Member ER", "Member NUE"]);
+assert.deepEqual(managementGroups.groups.map((group) => group.name).sort(), ["Blacklist", "Guest", "Member ER", "Member NUE"]);
 const memberGroupIds = managementGroups.groups.filter((group) => ["Member ER", "Member NUE"].includes(group.name)).map((group) => group.id);
 const guestGroupId = managementGroups.groups.find((group) => group.name === "Guest").id;
 const groupIds = [guestGroupId, memberGroupIds[0]];
@@ -1697,6 +1707,143 @@ assert.equal(replacedApplication.id, sentApplication.id, "resubmission replaces 
 assert.equal(replacedApplication.status, "SENT");
 await waitForMail(secondMailBefore);
 assert.notEqual(replacedApplication.pdf, sentApplication.pdf, "resubmission replaces the signed PDF");
+
+const blacklistId = managementGroups.groups.find((group) => group.name === "Blacklist").id;
+const blacklistUser = expectStatus(await request("POST", "/api/collections/users/records", { token: rootToken, body: { ...userBody("blacklist-target@example.test", "GUEST"), displayName: "Blacklist Target" } }), 200, "seed blacklist target");
+const blacklistToken = expectStatus(await request("POST", `/api/collections/users/impersonate/${blacklistUser.id}`, { token: rootToken, body: { duration: 300 } }), 200, "authenticate blacklist target").token;
+expectStatus(await request("PUT", `/api/bvhub/admin/users/${blacklistUser.id}/groups`, { token: adminLogin.token, body: { groups: [guestGroupId] } }), 200, "assign original guest group");
+const blacklistEventBody = { ...eventPayload, published: true, status: "OPEN_TO_ALL", capacity: 1 };
+const blacklistRegisteredEvent = expectStatus(await request("POST", "/api/bvhub/admin/events", { token: adminLogin.token, body: { ...blacklistEventBody, title: "Blacklist confirmed event", capacity: 2 } }), 201, "create retained registration event");
+const blacklistWaitingEvent = expectStatus(await request("POST", "/api/bvhub/admin/events", { token: adminLogin.token, body: { ...blacklistEventBody, title: "Blacklist waiting event" } }), 201, "create first blacklist waiting event");
+const blacklistLateEvent = expectStatus(await request("POST", "/api/bvhub/admin/events", { token: adminLogin.token, body: { ...blacklistEventBody, title: "Blacklist late waiting event", abmeldefrist: "2020-01-01T00:00:00.000Z" } }), 201, "create expired cancellation deadline event");
+for (const event of [blacklistWaitingEvent, blacklistLateEvent]) expectStatus(await request("POST", `/api/bvhub/events/${event.id}/registrations`, { token: memberLoginToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "fill blacklist test event");
+const retainedRegistration = expectStatus(await request("POST", `/api/bvhub/events/${blacklistRegisteredEvent.id}/registrations`, { token: blacklistToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "create retained registration");
+const retainedPayment = (await paymentsForRegistration(retainedRegistration.id, rootToken))[0];
+const firstWaiting = expectStatus(await request("POST", `/api/bvhub/events/${blacklistWaitingEvent.id}/registrations`, { token: blacklistToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "join first waiting list");
+const lateWaiting = expectStatus(await request("POST", `/api/bvhub/events/${blacklistLateEvent.id}/registrations`, { token: blacklistToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "join waiting list after cancellation deadline");
+assert.equal(firstWaiting.status, "WAITING");
+assert.equal(lateWaiting.status, "WAITING");
+const blacklistPath = `/api/bvhub/admin/users/${blacklistUser.id}/groups`;
+const addBlacklistBody = { groups: [guestGroupId, blacklistId], expectedGroups: [guestGroupId], idempotencyKey: randomUUID() };
+expectStatus(await request("PUT", blacklistPath, { token: memberLoginToken, body: addBlacklistBody }), 403, "member cannot assign Blacklist");
+expectStatus(await request("POST", "/api/collections/user_groups/records", { token: adminLogin.token, body: { user: blacklistUser.id, group: blacklistId } }), 403, "generic relation cannot bypass Blacklist transaction");
+expectStatus(await request("PATCH", `/api/collections/groups/records/${blacklistId}`, { token: adminLogin.token, body: { active: false } }), 403, "generic group update cannot disable Blacklist");
+const blacklistMailBefore = smtpMessages.length;
+const blacklistResult = expectStatus(await request("PUT", blacklistPath, { token: adminLogin.token, body: addBlacklistBody }), 200, "add Blacklist and exit all waiting lists");
+assert.deepEqual(blacklistResult.groups.map((group) => group.name).sort(), ["Blacklist", "Guest"]);
+assert.equal(blacklistResult.role, "GUEST");
+assert.equal(blacklistResult.active, true);
+const blacklistMail = await waitForMail(blacklistMailBefore);
+assert.deepEqual(smtpEnvelopes.at(-1).sort(), ["blacklist-target@example.test", "vorstand@bv-erlangen2025.de"], "one SMTP envelope has board To and member BCC");
+assert.match(blacklistMail.match(/^To:.*$/mi)?.[0] || "", /vorstand@bv-erlangen2025\.de/i);
+assert.doesNotMatch(blacklistMail.match(/^To:.*$/mi)?.[0] || "", /blacklist-target@example\.test/i);
+assert.doesNotMatch(blacklistMail.match(/^Cc:.*$/mi)?.[0] || "", /blacklist-target@example\.test/i);
+assert.match(blacklistMail, /Blacklist waiting event/);
+assert.match(blacklistMail, /Blacklist late waiting event/);
+assert.match(blacklistMail, /Bereits best=C3=A4tigt/);
+for (const registration of [firstWaiting, lateWaiting]) {
+  const stored = expectStatus(await request("GET", `/api/collections/event_registrations/records/${registration.id}`, { token: rootToken }), 200, "read blacklisted waiting history");
+  assert.equal(stored.status, "CANCELLED");
+  assert.equal(stored.cancellationReason, "BLACKLIST");
+  assert.ok(stored.cancelledAt);
+  assert.equal((await paymentsForRegistration(registration.id, rootToken)).length, 0);
+}
+assert.equal(expectStatus(await request("GET", `/api/collections/event_registrations/records/${retainedRegistration.id}`, { token: rootToken }), 200, "read retained registration").status, "REGISTERED");
+assert.deepEqual((await paymentsForRegistration(retainedRegistration.id, rootToken))[0], retainedPayment, "confirmed payment is unchanged");
+assert.equal(expectStatus(await request("GET", `/api/bvhub/events/${blacklistWaitingEvent.id}`, { token: blacklistToken }), 200, "read blocked event").registrationBlockedReason, "USER_BLACKLISTED");
+for (const event of [blacklistWaitingEvent, blacklistLateEvent]) {
+  const blocked = await request("POST", `/api/bvhub/events/${event.id}/registrations`, { token: blacklistToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } });
+  assert.equal(blocked.status, 409);
+  assert.equal(blocked.data.data?.code, "USER_BLACKLISTED");
+  const adminBlocked = await request("POST", `/api/bvhub/admin/events/${event.id}/participants`, { token: adminLogin.token, body: { userId: blacklistUser.id } });
+  assert.equal(adminBlocked.status, 409);
+  assert.equal(adminBlocked.data.data?.code, "USER_BLACKLISTED");
+}
+const blacklistTasks = () => request("GET", `/api/collections/notification_outbox/records?filter=${encodeURIComponent(`kind = "BLACKLIST_ADDED" && bccRecipient = "${blacklistUser.email}"`)}`, { token: rootToken });
+assert.equal(expectStatus(await blacklistTasks(), 200, "read blacklist task").items.length, 1);
+expectStatus(await request("PUT", blacklistPath, { token: adminLogin.token, body: addBlacklistBody }), 200, "retry successful blacklist save");
+expectStatus(await request("PUT", blacklistPath, { token: adminLogin.token, body: { groups: [guestGroupId, blacklistId], expectedGroups: [guestGroupId, blacklistId], idempotencyKey: randomUUID() } }), 200, "no-op group save");
+assert.equal(expectStatus(await blacklistTasks(), 200, "read deduplicated blacklist task").items.length, 1);
+assert.equal(smtpMessages.length, blacklistMailBefore + 1, "retry and no-op do not send extra mail");
+expectStatus(await request("PUT", blacklistPath, { token: adminLogin.token, body: { groups: [guestGroupId], expectedGroups: [guestGroupId, blacklistId], idempotencyKey: randomUUID() } }), 200, "remove Blacklist");
+assert.equal(expectStatus(await request("GET", `/api/collections/event_registrations/records/${firstWaiting.id}`, { token: rootToken }), 200, "read old waiting history").status, "CANCELLED");
+expectStatus(await request("POST", `/api/bvhub/events/${blacklistWaitingEvent.id}/registrations`, { token: blacklistToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "unblocked user joins waiting list afresh");
+const readdMailBefore = smtpMessages.length;
+expectStatus(await request("PUT", blacklistPath, { token: superLogin.token, body: { groups: [guestGroupId, blacklistId], expectedGroups: [guestGroupId], idempotencyKey: randomUUID() } }), 200, "superadmin re-adds Blacklist");
+assert.match(await waitForMail(readdMailBefore), /Blacklist waiting event/);
+assert.equal(expectStatus(await blacklistTasks(), 200, "read second blacklist task").items.length, 2, "new transition creates a second task");
+
+const rollbackBlacklistUser = expectStatus(await request("POST", "/api/collections/users/records", { token: rootToken, body: { ...userBody("blacklist-rollback@example.test", "GUEST"), displayName: "Blacklist Rollback" } }), 200, "seed blacklist rollback target");
+expectStatus(await request("PUT", `/api/bvhub/admin/users/${rollbackBlacklistUser.id}/groups`, { token: adminLogin.token, body: { groups: [guestGroupId] } }), 200, "seed audit row for blacklist rollback");
+const rollbackBlacklistToken = expectStatus(await request("POST", `/api/collections/users/impersonate/${rollbackBlacklistUser.id}`, { token: rootToken, body: { duration: 300 } }), 200, "authenticate blacklist rollback target").token;
+const rollbackWaiting = expectStatus(await request("POST", `/api/bvhub/events/${blacklistWaitingEvent.id}/registrations`, { token: rollbackBlacklistToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "seed rollback waiting registration");
+assert.equal(rollbackWaiting.status, "WAITING");
+const auditSchema = expectStatus(await request("GET", "/api/collections/audit_events", { token: rootToken }), 200, "read audit schema before blacklist rollback");
+const blacklistRollbackIndex = `CREATE UNIQUE INDEX idx_blacklist_tx_rollback ON audit_events (targetUser, eventType) WHERE targetUser = '${rollbackBlacklistUser.id}' AND eventType = 'USER_GROUPS_CHANGED'`;
+expectStatus(await request("PATCH", "/api/collections/audit_events", { token: rootToken, body: { indexes: [...auditSchema.indexes, blacklistRollbackIndex] } }), 200, "inject blacklist audit failure");
+const failedBlacklistMailBefore = smtpMessages.length;
+const failedBlacklist = await request("PUT", `/api/bvhub/admin/users/${rollbackBlacklistUser.id}/groups`, { token: adminLogin.token, body: { groups: [guestGroupId, blacklistId], expectedGroups: [guestGroupId], idempotencyKey: randomUUID() } });
+assert.ok(failedBlacklist.status >= 400, "audit failure rejects blacklist transaction");
+assert.deepEqual(expectStatus(await request("GET", `/api/bvhub/admin/users/${rollbackBlacklistUser.id}`, { token: adminLogin.token }), 200, "read rollback target").groups.map((group) => group.name), ["Guest"]);
+assert.equal(expectStatus(await request("GET", `/api/collections/event_registrations/records/${rollbackWaiting.id}`, { token: rootToken }), 200, "read rolled back waiting").status, "WAITING");
+assert.equal(smtpMessages.length, failedBlacklistMailBefore, "failed transaction sends no blacklist email");
+expectStatus(await request("PATCH", "/api/collections/audit_events", { token: rootToken, body: { indexes: auditSchema.indexes } }), 200, "remove blacklist audit failure constraint");
+
+const noWaitingUser = expectStatus(await request("POST", "/api/collections/users/records", { token: rootToken, body: { ...userBody("blacklist-no-waiting@example.test", "GUEST"), displayName: "Blacklist Zero Waiting" } }), 200, "seed zero-waiting target");
+const isolatedSmtp = expectStatus(await request("GET", "/api/settings", { token: rootToken }), 200, "read isolated SMTP before blacklist failure");
+expectStatus(await request("PATCH", "/api/settings", { token: rootToken, body: { ...isolatedSmtp, smtp: { ...isolatedSmtp.smtp, enabled: false } } }), 200, "disable isolated SMTP for blacklist retry");
+expectStatus(await request("PUT", `/api/bvhub/admin/users/${noWaitingUser.id}/groups`, { token: adminLogin.token, body: { groups: [blacklistId], expectedGroups: [], idempotencyKey: randomUUID() } }), 200, "blacklist commit survives SMTP failure without waiting registrations");
+const noWaitingTask = expectStatus(await request("GET", `/api/collections/notification_outbox/records?filter=${encodeURIComponent(`kind = "BLACKLIST_ADDED" && bccRecipient = "${noWaitingUser.email}"`)}`, { token: rootToken }), 200, "read zero-waiting failed task").items[0];
+assert.equal(noWaitingTask.status, "FAILED");
+assert.equal((typeof noWaitingTask.payload === "string" ? JSON.parse(noWaitingTask.payload) : noWaitingTask.payload).items.length, 0);
+expectStatus(await request("PATCH", "/api/settings", { token: rootToken, body: isolatedSmtp }), 200, "restore isolated SMTP after blacklist failure");
+expectStatus(await request("PATCH", `/api/collections/notification_outbox/records/${noWaitingTask.id}`, { token: rootToken, body: { nextAttemptAt: new Date(Date.now() - 1000).toISOString() } }), 200, "make blacklist retry due now");
+const retryBlacklistMailBefore = smtpMessages.length;
+let recoveredBlacklistTask = noWaitingTask;
+for (let i = 0; i < 75 && recoveredBlacklistTask.status !== "SENT"; i += 1) {
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  recoveredBlacklistTask = expectStatus(await request("GET", `/api/collections/notification_outbox/records/${noWaitingTask.id}`, { token: rootToken }), 200, "poll blacklist retry");
+}
+assert.equal(recoveredBlacklistTask.status, "SENT", "blacklist worker retries only its persisted task");
+assert.match(await waitForMail(retryBlacklistMailBefore), /Es bestanden keine Wartelistenpl/);
+assert.deepEqual(smtpEnvelopes.at(-1).sort(), ["blacklist-no-waiting@example.test", "vorstand@bv-erlangen2025.de"]);
+
+const raceBlacklistUser = expectStatus(await request("POST", "/api/collections/users/records", { token: rootToken, body: { ...userBody("blacklist-race@example.test", "GUEST"), displayName: "Blacklist Race" } }), 200, "seed blacklist race target");
+const raceBlacklistToken = expectStatus(await request("POST", `/api/collections/users/impersonate/${raceBlacklistUser.id}`, { token: rootToken, body: { duration: 300 } }), 200, "authenticate blacklist race target").token;
+const blacklistRaceEvent = expectStatus(await request("POST", "/api/bvhub/admin/events", { token: adminLogin.token, body: { ...blacklistEventBody, title: "Blacklist race event", capacity: 2 } }), 201, "create blacklist race event");
+const [raceAdd, raceRegistration] = await Promise.all([
+  request("PUT", `/api/bvhub/admin/users/${raceBlacklistUser.id}/groups`, { token: adminLogin.token, body: { groups: [blacklistId], expectedGroups: [], idempotencyKey: randomUUID() } }),
+  request("POST", `/api/bvhub/events/${blacklistRaceEvent.id}/registrations`, { token: raceBlacklistToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }),
+]);
+assert.equal(raceAdd.status, 200, "blacklist transition wins or follows the registration transaction");
+assert.ok([201, 409].includes(raceRegistration.status), "concurrent registration has a deterministic business outcome");
+const raceRows = expectStatus(await request("GET", `/api/collections/event_registrations/records?filter=${encodeURIComponent(`event = "${blacklistRaceEvent.id}" && user = "${raceBlacklistUser.id}"`)}`, { token: rootToken }), 200, "read blacklist race result").items;
+assert.equal(raceRows.some((row) => row.status === "WAITING"), false);
+assert.equal(raceRows.some((row) => row.status === "REGISTERED"), raceRegistration.status === 201);
+
+const staleWaitEvent = expectStatus(await request("POST", "/api/bvhub/admin/events", { token: adminLogin.token, body: { ...blacklistEventBody, title: "Blacklist promotion guard event" } }), 201, "create promotion guard event");
+expectStatus(await request("POST", `/api/bvhub/events/${staleWaitEvent.id}/registrations`, { token: memberLoginToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "fill promotion guard event");
+const staleBlacklistedWaiting = expectStatus(await request("POST", "/api/collections/event_registrations/records", { token: rootToken, body: { event: staleWaitEvent.id, user: blacklistUser.id, status: "WAITING", waitingAt: new Date(Date.now() - 60_000).toISOString(), checkoutRegion: "ER", termsVersion: "TEST-STALE-WAITING", termsAcceptedAt: new Date().toISOString() } }), 200, "simulate stale waiting record inserted by technical superuser");
+const eligibleWaiting = expectStatus(await request("POST", `/api/bvhub/events/${staleWaitEvent.id}/registrations`, { token: rollbackBlacklistToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "queue eligible user behind stale Blacklist record");
+assert.equal(eligibleWaiting.status, "WAITING");
+expectStatus(await request("DELETE", `/api/bvhub/events/${staleWaitEvent.id}/registrations/me`, { token: memberLoginToken }), 200, "cancel filled place and promote next eligible user");
+const skippedWaiting = expectStatus(await request("GET", `/api/collections/event_registrations/records/${staleBlacklistedWaiting.id}`, { token: rootToken }), 200, "read skipped blacklist waiter");
+assert.equal(skippedWaiting.status, "CANCELLED");
+assert.equal(skippedWaiting.cancellationReason, "BLACKLIST");
+assert.equal((await paymentsForRegistration(staleBlacklistedWaiting.id, rootToken)).length, 0);
+assert.equal(expectStatus(await request("GET", `/api/collections/event_registrations/records/${eligibleWaiting.id}`, { token: rootToken }), 200, "read promoted eligible waiter").status, "REGISTERED");
+
+const dualBlacklistUser = expectStatus(await request("POST", "/api/collections/users/records", { token: rootToken, body: { ...userBody("blacklist-dual@example.test", "GUEST"), displayName: "Blacklist Dual Admin" } }), 200, "seed dual administrator target");
+const dualPath = `/api/bvhub/admin/users/${dualBlacklistUser.id}/groups`;
+const dualBodies = [randomUUID(), randomUUID()].map((idempotencyKey) => ({ groups: [blacklistId], expectedGroups: [], idempotencyKey }));
+const dualResults = await Promise.all([
+  request("PUT", dualPath, { token: adminLogin.token, body: dualBodies[0] }),
+  request("PUT", dualPath, { token: superLogin.token, body: dualBodies[1] }),
+]);
+assert.deepEqual(dualResults.map((result) => result.status).sort(), [200, 409], "two administrators cannot apply the same stale Blacklist transition twice");
+assert.equal(dualResults.find((result) => result.status === 409).data.data?.code, "GROUPS_STALE");
+const dualTasks = expectStatus(await request("GET", `/api/collections/notification_outbox/records?filter=${encodeURIComponent(`kind = "BLACKLIST_ADDED" && bccRecipient = "${dualBlacklistUser.email}"`)}`, { token: rootToken }), 200, "read dual-admin tasks");
+assert.equal(dualTasks.items.length, 1, "dual-admin race creates one notification task");
 
 expectStatus(await request("PATCH", `/api/collections/users/records/${admin.id}`, {
   token: rootToken, body: { active: false },

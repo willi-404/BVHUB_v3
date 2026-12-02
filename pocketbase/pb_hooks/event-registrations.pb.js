@@ -21,6 +21,7 @@ routerAdd("POST", "/api/bvhub/events/{id}/registrations", (e) => {
   const body = registrations.registrationPayload(e);
   if (!event.getBool("published") || !api.roleCanRegister(user.getString("role"), event.getString("status")) || ["CANCELLED", "COMPLETED"].includes(event.getString("status")) || Date.parse(event.getString("end")) <= Date.now() || !venue.getBool("active") || !venue.getString("checkoutRegion") || venue.getString("checkoutRegion") !== body.checkoutRegion) return e.json(409, { message: "Event ist nicht registrierbar" });
   let result;
+  let blacklisted = false;
   const notificationIds = [];
   $app.runInTransaction((txApp) => {
     const txEvent = api.event(txApp, event.id);
@@ -29,6 +30,7 @@ routerAdd("POST", "/api/bvhub/events/{id}/registrations", (e) => {
     const now = api.nowIso();
     require(`${__hooks}/user-deletion-service.js`).assertNotDeleting(txApp, txUser.id);
     if (!txUser.getBool("active") || !txUser.getBool("verified") || !txEvent.getBool("published") || !api.roleCanRegister(txUser.getString("role"), txEvent.getString("status")) || Date.parse(txEvent.getString("end")) <= Date.parse(now) || !txVenue.getBool("active") || txVenue.getString("checkoutRegion") !== body.checkoutRegion) throw new ApiError(409, "Event ist nicht registrierbar", {});
+    if (registrations.isBlacklisted(txApp, txUser.id)) { blacklisted = true; return; }
     let promoted = false;
     while (api.registrationCount(txApp, txEvent.id) < txEvent.getInt("capacity") && registrations.waitingRegistrations(txApp, txEvent).length) {
       registrations.promoteNextWaiting(txApp, txEvent, now, notificationIds, false);
@@ -55,6 +57,7 @@ routerAdd("POST", "/api/bvhub/events/{id}/registrations", (e) => {
       require(`${__hooks}/admin-service.js`).audit(txApp, txUser.id, txUser.id, "EVENT_REGISTERED", { eventId: txEvent.id, eventTitle: txEvent.getString("title"), status });
     }
   });
+  if (blacklisted) return e.json(409, { message: "Benutzer ist für neue Anmeldungen gesperrt", data: { code: "USER_BLACKLISTED" } });
   registrations.deliverNotifications($app, notificationIds);
   return e.json(201, registrations.registrationDto(result));
 }, $apis.requireAuth("users"));
@@ -258,6 +261,7 @@ routerAdd("POST", "/api/bvhub/admin/events/{id}/participants", (e) => {
   const venue = api.venue($app, event.getString("venue"));
   if (!venue.getBool("active") || !venue.getString("checkoutRegion")) throw new ApiError(409, "Veranstaltungsort ist nicht konfiguriert", {});
   let result;
+  let blacklisted = false;
   const notificationIds = [];
   $app.runInTransaction((txApp) => {
     const txAdmin = api.userRecord(txApp, admin.id);
@@ -266,6 +270,7 @@ routerAdd("POST", "/api/bvhub/admin/events/{id}/participants", (e) => {
     const txVenue = api.venue(txApp, txEvent.getString("venue"));
     require(`${__hooks}/user-deletion-service.js`).assertNotDeleting(txApp, txTarget.id);
     if (!txAdmin.getBool("active") || !txAdmin.getBool("verified") || !["ADMIN", "SUPER_ADMIN"].includes(txAdmin.getString("role")) || !txTarget.getBool("active") || !txTarget.getBool("verified")) throw new ForbiddenError("Verwaltungszugriff nicht erlaubt");
+    if (registrations.isBlacklisted(txApp, txTarget.id)) { blacklisted = true; return; }
     if (["CANCELLED", "COMPLETED"].includes(txEvent.getString("status")) || Date.parse(txEvent.getString("end")) <= Date.now() || !txVenue.getBool("active") || !txVenue.getString("checkoutRegion")) throw new ApiError(409, "Event ist nicht registrierbar", {});
     const current = txApp.findRecordsByFilter("event_registrations", `event = '${txEvent.id}' && user = '${txTarget.id}'`, "", 1, 0)[0] || null;
     if (current && current.getString("status") === "REGISTERED") {
@@ -283,6 +288,7 @@ routerAdd("POST", "/api/bvhub/admin/events/{id}/participants", (e) => {
     registrations.queueNotification(txApp, registration, txTarget, txEvent, txVenue, "EVENT_ADMIN_ADDED", now, {}, notificationIds);
     require(`${__hooks}/admin-service.js`).audit(txApp, txAdmin.id, txTarget.id, "PARTICIPANT_ADDED", { eventId: txEvent.id, eventTitle: txEvent.getString("title") });
   });
+  if (blacklisted) return e.json(409, { message: "Benutzer ist für neue Anmeldungen gesperrt", data: { code: "USER_BLACKLISTED" } });
   registrations.deliverNotifications($app, notificationIds);
   return e.json(201, { registrationId: result.id, userId: target.id, status: result.getString("status") });
 }, $apis.requireAuth("users"));

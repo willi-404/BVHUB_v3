@@ -100,12 +100,13 @@ function purgeEventDependencies(app, eventId) {
     });
   } catch (_) {}
 }
-function eventDtoForUser(app, record, userRecord) {
+function eventDtoForUser(app, record, userRecord, blacklisted = require(`${__hooks}/event-registration-service.js`).isBlacklisted(app, userRecord.id)) {
   const dto = eventDto(app, record);
   const mine = app.findRecordsByFilter("event_registrations", `event = '${record.id}' && user = '${userRecord.id}'`, "", 1, 0)[0];
   dto.myRegistrationStatus = mine ? mine.getString("status") : null;
   const now = Date.now();
-  dto.canRegister = dto.published === true && roleCanRegister(userRecord.getString("role"), dto.status) && dto.venue.active === true && Boolean(dto.venue.checkoutRegion) && Date.parse(dto.end) > now && dto.myRegistrationStatus !== "REGISTERED" && dto.myRegistrationStatus !== "WAITING";
+  dto.registrationBlockedReason = blacklisted ? "USER_BLACKLISTED" : null;
+  dto.canRegister = !blacklisted && dto.published === true && roleCanRegister(userRecord.getString("role"), dto.status) && dto.venue.active === true && Boolean(dto.venue.checkoutRegion) && Date.parse(dto.end) > now && dto.myRegistrationStatus !== "REGISTERED" && dto.myRegistrationStatus !== "WAITING";
   dto.canCancel = ["REGISTERED", "WAITING"].includes(dto.myRegistrationStatus) && Date.parse(dto.abmeldefrist) > now;
   return dto;
 }
@@ -150,7 +151,8 @@ function publicEvents(app, e, detailId) {
   }
   const query = e.requestInfo().query || {};
   const records = listPublishedEvents(app, String(query.showAll || "") === "true");
-  return { items: records.map((record) => eventDtoForUser(app, record, e.auth)), totalItems: records.length };
+  const blacklisted = require(`${__hooks}/event-registration-service.js`).isBlacklisted(app, e.auth.id);
+  return { items: records.map((record) => eventDtoForUser(app, record, e.auth, blacklisted)), totalItems: records.length };
 }
 function parseVenue(value, existing) {
   const name = value.name !== undefined ? value.name : existing ? existing.getString("name") : "";

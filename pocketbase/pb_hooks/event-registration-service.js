@@ -3,7 +3,12 @@ function registrationFor(app, event, user) {
 }
 
 function registrationDto(record) {
-  return { id: record.id, event: record.getString("event"), user: record.getString("user"), status: record.getString("status"), registeredAt: record.getString("registeredAt"), waitingAt: record.getString("waitingAt"), cancelledAt: record.getString("cancelledAt"), checkoutRegion: record.getString("checkoutRegion"), termsVersion: record.getString("termsVersion"), termsAcceptedAt: record.getString("termsAcceptedAt"), created: record.getString("created"), updated: record.getString("updated") };
+  return { id: record.id, event: record.getString("event"), user: record.getString("user"), status: record.getString("status"), registeredAt: record.getString("registeredAt"), waitingAt: record.getString("waitingAt"), cancelledAt: record.getString("cancelledAt"), cancellationReason: record.getString("cancellationReason"), checkoutRegion: record.getString("checkoutRegion"), termsVersion: record.getString("termsVersion"), termsAcceptedAt: record.getString("termsAcceptedAt"), created: record.getString("created"), updated: record.getString("updated") };
+}
+
+function isBlacklisted(app, userId) {
+  const group = app.findRecordsByFilter("groups", "name = 'Blacklist'", "", 1, 0)[0];
+  return Boolean(group && app.findRecordsByFilter("user_groups", "user = {:user} && group = {:group}", "", 1, 0, { user: userId, group: group.id }).length);
 }
 
 function registrationPayload(e) {
@@ -34,8 +39,8 @@ function waitingRegistrations(app, event) {
 
 function setStatus(record, status, now, waiting) {
   record.set("status", status);
-  if (status === "REGISTERED") { record.set("registeredAt", now); record.set("waitingAt", ""); record.set("cancelledAt", ""); }
-  else if (status === "WAITING") { record.set("waitingAt", waiting || now); record.set("registeredAt", ""); record.set("cancelledAt", ""); }
+  if (status === "REGISTERED") { record.set("registeredAt", now); record.set("waitingAt", ""); record.set("cancelledAt", ""); record.set("cancellationReason", ""); }
+  else if (status === "WAITING") { record.set("waitingAt", waiting || now); record.set("registeredAt", ""); record.set("cancelledAt", ""); record.set("cancellationReason", ""); }
   else record.set("cancelledAt", now);
 }
 
@@ -47,8 +52,17 @@ function notifyWaitingPositions(app, event, venue, now, deliveryIds) {
 }
 
 function promoteNextWaiting(app, event, now, deliveryIds, notifyPositions = true) {
-  const waiting = waitingRegistrations(app, event)[0] || null;
-  if (!waiting) return null;
+  let waiting = waitingRegistrations(app, event)[0] || null;
+  while (waiting && isBlacklisted(app, waiting.getString("user"))) {
+    setStatus(waiting, "CANCELLED", now);
+    waiting.set("cancellationReason", "BLACKLIST");
+    app.save(waiting);
+    waiting = waitingRegistrations(app, event)[0] || null;
+  }
+  if (!waiting) {
+    if (notifyPositions) notifyWaitingPositions(app, event, app.findRecordById("venues", event.getString("venue")), now, deliveryIds);
+    return null;
+  }
   const user = app.findRecordById("users", waiting.getString("user"));
   const venue = app.findRecordById("venues", event.getString("venue"));
   setStatus(waiting, "REGISTERED", now); app.save(waiting);
@@ -75,4 +89,4 @@ function deliverNotifications(app, ids) {
   ids.forEach((id) => service.deliver(app, id));
 }
 
-module.exports = { registrationFor, registrationDto, registrationPayload, queueNotification, setStatus, waitingRegistrations, notifyWaitingPositions, promoteNextWaiting, cancelRegistration, deliverNotifications };
+module.exports = { registrationFor, registrationDto, registrationPayload, queueNotification, setStatus, isBlacklisted, waitingRegistrations, notifyWaitingPositions, promoteNextWaiting, cancelRegistration, deliverNotifications };

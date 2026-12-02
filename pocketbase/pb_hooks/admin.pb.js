@@ -99,26 +99,81 @@ routerAdd("PUT", "/api/bvhub/admin/users/{id}/groups", (e) => {
   const current = service.actor(e);
   const targetId = service.pathId(e);
   const payload = service.body(e);
-  if (Object.keys(payload).length !== 1 || !Object.hasOwn(payload, "groups")) throw new BadRequestError("Ungültige Gruppenänderung");
+  if (!Object.hasOwn(payload, "groups") || Object.keys(payload).some((key) => !["groups", "expectedGroups", "idempotencyKey"].includes(key))) throw new BadRequestError("Ungültige Gruppenänderung");
+  if (payload.expectedGroups !== undefined && (!Array.isArray(payload.expectedGroups) || payload.expectedGroups.some((id) => typeof id !== "string"))) throw new BadRequestError("Ungültiger Gruppenstand");
+  if (payload.idempotencyKey !== undefined && (typeof payload.idempotencyKey !== "string" || !/^[a-zA-Z0-9_-]{16,80}$/.test(payload.idempotencyKey))) throw new BadRequestError("Ungültiger Idempotenzschlüssel");
   const target = service.findUser($app, targetId);
   if (target.id === current.id || !service.MANAGED_ROLES.includes(target.getString("role"))) throw new ForbiddenError("Dieser Benutzer darf nicht verwaltet werden");
+  let noticeId;
+  let conflict;
   $app.runInTransaction((txApp) => {
     const txActor = service.findUser(txApp, current.id);
     const txTarget = service.findUser(txApp, targetId);
     require(`${__hooks}/user-deletion-service.js`).assertNotDeleting(txApp, txTarget.id);
     if (!txActor.getBool("active") || !txActor.getBool("verified") || !["ADMIN", "SUPER_ADMIN"].includes(txActor.getString("role")) || txTarget.id === txActor.id || !service.MANAGED_ROLES.includes(txTarget.getString("role"))) throw new ForbiddenError("Dieser Benutzer darf nicht verwaltet werden");
     const ids = service.targetGroupIds(txApp, payload.groups);
-    const previousGroups = service.groupsFor(txApp, txTarget.id).map((group) => group.name);
-    txApp.findRecordsByFilter("user_groups", `user = '${txTarget.id}'`, "", 100, 0).forEach((assignment) => txApp.delete(assignment));
-    ids.forEach((groupId) => {
+    const requestHash = $security.sha256(JSON.stringify([...ids].sort()));
+    if (payload.idempotencyKey) {
+      const existing = txApp.findRecordsByFilter("audit_events", "idempotencyKey = {:key}", "", 1, 0, { key: payload.idempotencyKey })[0];
+      if (existing) {
+        let metadata = {};
+        try { metadata = JSON.parse(existing.getString("metadata")); } catch (_) {}
+        if (existing.getString("eventType") !== "USER_GROUPS_CHANGED" || existing.getString("actorUser") !== txActor.id || existing.getString("targetUser") !== txTarget.id || metadata.requestHash !== requestHash) conflict = "IDEMPOTENCY_CONFLICT";
+        return;
+      }
+    }
+    const managed = new Map(service.groupRecords(txApp).map((group) => [group.id, group]));
+    const assignments = service.groupAssignments(txApp, txTarget.id);
+    const previousIds = assignments.map((assignment) => assignment.getString("group")).filter((id) => managed.has(id));
+    if (payload.expectedGroups && JSON.stringify([...payload.expectedGroups].sort()) !== JSON.stringify([...previousIds].sort())) { conflict = "GROUPS_STALE"; return; }
+    if (JSON.stringify([...ids].sort()) === JSON.stringify([...previousIds].sort())) return;
+    const blacklist = [...managed.values()].find((group) => group.getString("name") === "Blacklist");
+    const added = blacklist && ids.includes(blacklist.id) && !previousIds.includes(blacklist.id);
+    const removed = blacklist && !ids.includes(blacklist.id) && previousIds.includes(blacklist.id);
+    if ((added || removed) && (!payload.idempotencyKey || !payload.expectedGroups)) throw new BadRequestError("Bestätigung der Gruppenänderung fehlt");
+    const previousGroups = previousIds.map((id) => managed.get(id).getString("name"));
+    assignments.filter((assignment) => managed.has(assignment.getString("group")) && !ids.includes(assignment.getString("group"))).forEach((assignment) => txApp.delete(assignment));
+    ids.filter((id) => !previousIds.includes(id)).forEach((groupId) => {
       const assignment = new Record(txApp.findCollectionByNameOrId("user_groups"));
       assignment.set("user", txTarget.id);
       assignment.set("group", groupId);
       txApp.save(assignment);
     });
+    const now = new Date().toISOString();
+    const cancelledWaiting = [];
+    if (added) {
+      const registrations = require(`${__hooks}/event-registration-service.js`);
+      for (;;) {
+        const page = txApp.findRecordsByFilter("event_registrations", "user = {:user} && status = 'WAITING'", "waitingAt,created,id", 500, 0, { user: txTarget.id });
+        if (!page.length) break;
+        page.forEach((waiting) => {
+          const event = txApp.findRecordById("events", waiting.getString("event"));
+          registrations.setStatus(waiting, "CANCELLED", now);
+          waiting.set("cancellationReason", "BLACKLIST");
+          txApp.save(waiting);
+          cancelledWaiting.push({ registrationId: waiting.id, eventTitle: event.getString("title"), eventStart: event.getString("start") });
+        });
+      }
+    }
     const groups = service.groupsFor(txApp, txTarget.id).map((group) => group.name);
-    service.audit(txApp, txActor.id, txTarget.id, "USER_GROUPS_CHANGED", { previousGroups, groups });
+    const audit = service.audit(txApp, txActor.id, txTarget.id, "USER_GROUPS_CHANGED", { previousGroups, groups, blacklistChange: added ? "ADDED" : removed ? "REMOVED" : null, cancelledWaiting, changedAt: now, requestHash }, payload.idempotencyKey);
+    if (added) {
+      const notice = new Record(txApp.findCollectionByNameOrId("notification_outbox"));
+      notice.set("kind", "BLACKLIST_ADDED");
+      notice.set("operationId", audit.id);
+      notice.set("recipient", "vorstand@bv-erlangen2025.de");
+      notice.set("bccRecipient", txTarget.getString("email"));
+      notice.set("payload", JSON.stringify({ displayName: txTarget.getString("displayName") || `${txTarget.getString("firstName")} ${txTarget.getString("lastName")}`.trim(), changedAt: now, items: cancelledWaiting }));
+      notice.set("status", "PENDING");
+      notice.set("attempts", 1);
+      notice.set("dedupeKey", `blacklist:${audit.id}`);
+      notice.set("nextAttemptAt", now);
+      txApp.save(notice);
+      noticeId = notice.id;
+    }
   });
+  if (conflict) return e.json(409, { message: conflict === "GROUPS_STALE" ? "Gruppen wurden geändert" : "Idempotenzschlüssel bereits verwendet", data: { code: conflict } });
+  if (noticeId) require(`${__hooks}/notification-service.js`).deliverBoard($app, noticeId);
   return e.json(200, service.userDto($app, service.findUser($app, targetId)));
 }, $apis.requireAuth("users"));
 
