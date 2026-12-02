@@ -4,6 +4,8 @@ import { e2ePocketBaseUrl } from "./e2e/test-endpoints"
 export default defineConfig({
   testDir: "./e2e",
   fullyParallel: false,
+  // The real PocketBase suites share E2E_POCKETBASE_URL and must not own it concurrently.
+  workers: 1,
   retries: 1,
   reporter: [["html", { outputFolder: "playwright-report", open: "never" }]],
   use: {

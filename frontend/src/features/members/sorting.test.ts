@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { sortMembers } from "./sorting"
-import type { Member } from "../../app/components/shared/MemberTypes"
+import type { Member } from "./types/view"
 
 const member = (
   id: string,

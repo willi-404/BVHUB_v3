@@ -1,5 +1,5 @@
 import { pb } from "../../../lib/pocketbase"
-import type { Member, Group } from "../../../app/components/shared/MemberTypes"
+import type { Member, Group } from "../types/view"
 import type { AdminMemberDetails } from "../../memberCardScanner/types"
 
 export interface MemberFilters {

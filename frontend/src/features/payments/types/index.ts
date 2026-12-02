@@ -28,6 +28,9 @@ export interface PaymentRecord {
   purpose: string
   active: boolean
   paidAt: string | null
+  settlementReason?: "MEMBER_WAIVER" | null
+  waiverOperationId?: string | null
+  waivedAt?: string | null
   created: string
   updated: string
 }
