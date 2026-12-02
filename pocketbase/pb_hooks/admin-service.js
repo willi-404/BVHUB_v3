@@ -29,8 +29,12 @@ function findUser(app, id) {
 }
 
 function groupRecords(app) {
-  return app.findRecordsByFilter("groups", "active = true", "name", 100, 0)
-    .filter((group) => MANAGED_GROUPS.includes(group.getString("name")));
+  const managed = [];
+  for (let offset = 0; ; offset += 100) {
+    const page = app.findRecordsByFilter("groups", "active = true", "name", 100, offset);
+    managed.push(...page.filter((group) => MANAGED_GROUPS.includes(group.getString("name"))));
+    if (page.length < 100) return managed;
+  }
 }
 
 function groupAssignments(app, userId) {
