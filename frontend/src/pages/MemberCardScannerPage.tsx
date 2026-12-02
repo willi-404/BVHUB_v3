@@ -7,7 +7,7 @@ import { Button } from "../app/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../app/components/ui/card";
 import { Separator } from "../app/components/ui/separator";
 import { Skeleton } from "../app/components/ui/skeleton";
-import { MemberDetailContent } from "../app/components/shared/MemberDetailContent";
+import { MemberDetailContent } from "../features/memberCardScanner/components/MemberDetailContent";
 import { useI18n } from "../i18n";
 import { verifyAdminMemberCard } from "../features/memberCardScanner/api/adminMemberCardApi";
 import { defaultScannerFactory, parseMemberCardToken, type ScannerFactory, type ScannerInstance } from "../features/memberCardScanner/hooks/qrScannerAdapter";

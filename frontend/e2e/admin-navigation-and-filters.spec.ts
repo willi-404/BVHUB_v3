@@ -176,7 +176,7 @@ test("event management navigation uses the admin route and its scroll container"
   await page.getByRole("button", { name: "Event management" }).click()
   await expect(page).toHaveURL("/admin/events")
 
-  const desktopMain = page.locator("main").first()
+  const desktopMain = page.locator("main").filter({ hasText: "Admin event 18" })
   await expect(desktopMain).toBeVisible()
   const desktopBox = await desktopMain.boundingBox()
   expect(desktopBox).not.toBeNull()
@@ -194,7 +194,8 @@ test("event management navigation uses the admin route and its scroll container"
     .getByRole("button", { name: "Event management" })
     .click()
   await expect(page).toHaveURL("/admin/events")
-  const mobileMain = page.locator("main").first()
+  const mobileMain = page.locator("main").filter({ hasText: "Admin event 18" })
+  await expect(mobileMain).toBeVisible()
   const mobileBox = await mobileMain.boundingBox()
   expect(mobileBox).not.toBeNull()
   await page.mouse.move((mobileBox?.x ?? 0) + 24, (mobileBox?.y ?? 0) + 120)

@@ -10,7 +10,8 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "check": "corepack pnpm typecheck && corepack pnpm test && corepack pnpm build",
+    "check": "corepack pnpm typecheck && corepack pnpm check:boundaries && corepack pnpm test && corepack pnpm build",
+    "check:boundaries": "node scripts/check-boundaries.mjs",
     "format": "oxfmt"
   },
   "dependencies": {

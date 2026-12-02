@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { primaryNavMessageKey } from "./navigationLabels";
-import type { PrimaryNavTab } from "./navigationLabels";
+import { primaryNavMessageKey } from "../app/layout/navigationLabels";
+import type { PrimaryNavTab } from "../app/layout/navigationLabels";
 
 describe("primary navigation labels", () => {
   it("maps each primary tab to its own navigation message", () => {

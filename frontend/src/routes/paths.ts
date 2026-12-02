@@ -1,4 +1,4 @@
-import type { PrimaryNavTab } from "../pages/navigationLabels";
+import type { PrimaryNavTab } from "../app/layout/navigationLabels";
 
 export const routes = {
   home: "/home",
