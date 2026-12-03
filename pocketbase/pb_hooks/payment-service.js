@@ -63,6 +63,20 @@ function ensurePaymentForRegistration(app, registration, user, event) {
   const existing = paymentForRegistration(app, registration.id);
   if (existing) {
     if (!existing.getBool("active")) {
+      // A cancelled, unpaid registration starts a new billing cycle when it is restored.
+      if (!existing.getString("paidAt")) {
+        const role = user.getString("role");
+        if (!ROLES.includes(role)) throw new BadRequestError("Ungültige Benutzerrolle");
+        const amountCents = role === "GUEST" ? event.getInt("guestFeeCents") : 0;
+        const required = role === "GUEST" && amountCents > 0;
+        existing.set("roleSnapshot", role);
+        existing.set("amountCents", amountCents);
+        existing.set("paymentRequired", required);
+        existing.set("status", required ? "UNPAID" : "PAID");
+        existing.set("settlementReason", "");
+        existing.set("waiverOperationId", "");
+        existing.set("waivedAt", "");
+      }
       existing.set("active", true);
       app.save(existing);
     }
@@ -168,6 +182,9 @@ function paymentDto(app, payment, options) {
     purpose: payment.getString("purpose"),
     active: payment.getBool("active"),
     paidAt: payment.getString("paidAt") || null,
+    settlementReason: payment.getString("settlementReason") || null,
+    waiverOperationId: payment.getString("waiverOperationId") || null,
+    waivedAt: payment.getString("waivedAt") || null,
     created: payment.getString("created"),
     updated: payment.getString("updated"),
   };

@@ -13,6 +13,7 @@ routerAdd("GET", "/api/bvhub/me/payments/{id}", (e) => {
   const user = service.requireUser(e);
   const payment = service.findPayment($app, service.pathValue(e, "paymentId"));
   if (payment.getString("user") !== user.id) throw new ApiError(404, "Zahlung nicht gefunden", {});
+  if (!payment.getBool("active")) throw new ApiError(410, "Zahlung ist nicht mehr aktiv", { code: "PAYMENT_INACTIVE" });
   service.noStore(e);
   return e.json(200, service.paymentDto($app, payment, { settings: true }));
 }, $apis.requireAuth("users"));
@@ -75,17 +76,20 @@ routerAdd("PATCH", "/api/bvhub/admin/payments/{paymentId}/status", (e) => {
   const payment = service.findPayment($app, service.pathValue(e, "paymentId"));
   const nextStatus = service.statusPayload(e);
   $app.runInTransaction((txApp) => {
+    const txActor = txApp.findRecordById("users", actor.id);
+    if (!txActor.getBool("active") || !txActor.getBool("verified") || !["ADMIN", "SUPER_ADMIN"].includes(txActor.getString("role"))) throw new ForbiddenError("Verwaltungszugriff nicht erlaubt");
     const current = txApp.findRecordById("payments", payment.id);
     require(`${__hooks}/user-deletion-service.js`).assertNotDeleting(txApp, current.getString("user"));
+    if (!current.getBool("active") || !current.getBool("paymentRequired")) throw new ApiError(409, "Zahlung kann nicht geändert werden", { code: "PAYMENT_NOT_COLLECTIBLE" });
     const oldStatus = current.getString("status");
     if (oldStatus === nextStatus) return;
     current.set("status", nextStatus);
     current.set("paidAt", nextStatus === "PAID" ? new Date().toISOString() : "");
-    current.set("paidBy", nextStatus === "PAID" ? actor.id : "");
+    current.set("paidBy", nextStatus === "PAID" ? txActor.id : "");
     txApp.save(current);
     const audit = new Record(txApp.findCollectionByNameOrId("audit_events"));
     audit.set("eventType", "PAYMENT_STATUS_CHANGED");
-    audit.set("actorUser", actor.id);
+    audit.set("actorUser", txActor.id);
     audit.set("targetUser", current.getString("user"));
     audit.set("metadata", JSON.stringify({ paymentId: current.id, eventId: current.getString("event"), oldStatus, newStatus: nextStatus }));
     txApp.save(audit);

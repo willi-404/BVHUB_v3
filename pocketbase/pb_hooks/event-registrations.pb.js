@@ -21,11 +21,22 @@ routerAdd("POST", "/api/bvhub/events/{id}/registrations", (e) => {
   const body = registrations.registrationPayload(e);
   if (!event.getBool("published") || !api.roleCanRegister(user.getString("role"), event.getString("status")) || ["CANCELLED", "COMPLETED"].includes(event.getString("status")) || Date.parse(event.getString("end")) <= Date.now() || !venue.getBool("active") || !venue.getString("checkoutRegion") || venue.getString("checkoutRegion") !== body.checkoutRegion) return e.json(409, { message: "Event ist nicht registrierbar" });
   let result;
+  let blacklisted = false;
   const notificationIds = [];
   $app.runInTransaction((txApp) => {
     const txEvent = api.event(txApp, event.id);
     const txUser = api.userRecord(txApp, user.id);
     const txVenue = api.venue(txApp, txEvent.getString("venue"));
+    const now = api.nowIso();
+    require(`${__hooks}/user-deletion-service.js`).assertNotDeleting(txApp, txUser.id);
+    if (!txUser.getBool("active") || !txUser.getBool("verified") || !txEvent.getBool("published") || !api.roleCanRegister(txUser.getString("role"), txEvent.getString("status")) || Date.parse(txEvent.getString("end")) <= Date.parse(now) || !txVenue.getBool("active") || txVenue.getString("checkoutRegion") !== body.checkoutRegion) throw new ApiError(409, "Event ist nicht registrierbar", {});
+    if (registrations.isBlacklisted(txApp, txUser.id)) { blacklisted = true; return; }
+    let promoted = false;
+    while (api.registrationCount(txApp, txEvent.id) < txEvent.getInt("capacity") && registrations.waitingRegistrations(txApp, txEvent).length) {
+      registrations.promoteNextWaiting(txApp, txEvent, now, notificationIds, false);
+      promoted = true;
+    }
+    if (promoted) registrations.notifyWaitingPositions(txApp, txEvent, txVenue, now, notificationIds);
     const current = registrations.registrationFor(txApp, txEvent, txUser);
     if (current && ["REGISTERED", "WAITING"].includes(current.getString("status"))) {
       if (current.getString("status") === "REGISTERED") payments.ensurePaymentForRegistration(txApp, current, txUser, txEvent);
@@ -34,7 +45,6 @@ routerAdd("POST", "/api/bvhub/events/{id}/registrations", (e) => {
     }
     const previousStatus = current ? current.getString("status") : null;
     const count = api.registrationCount(txApp, txEvent.id);
-    const now = api.nowIso();
     const record = current || new Record(txApp.findCollectionByNameOrId("event_registrations"));
     const status = count >= txEvent.getInt("capacity") ? "WAITING" : "REGISTERED";
     record.set("event", txEvent.id); record.set("user", txUser.id); record.set("checkoutRegion", body.checkoutRegion); record.set("termsVersion", body.termsVersion); record.set("termsAcceptedAt", now);
@@ -47,6 +57,7 @@ routerAdd("POST", "/api/bvhub/events/{id}/registrations", (e) => {
       require(`${__hooks}/admin-service.js`).audit(txApp, txUser.id, txUser.id, "EVENT_REGISTERED", { eventId: txEvent.id, eventTitle: txEvent.getString("title"), status });
     }
   });
+  if (blacklisted) return e.json(409, { message: "Benutzer ist für neue Anmeldungen gesperrt", data: { code: "USER_BLACKLISTED" } });
   registrations.deliverNotifications($app, notificationIds);
   return e.json(201, registrations.registrationDto(result));
 }, $apis.requireAuth("users"));
@@ -72,6 +83,7 @@ routerAdd("DELETE", "/api/bvhub/events/{id}/registrations/me", (e) => {
     const txUser = api.userRecord(txApp, user.id);
     const record = registrations.registrationFor(txApp, txEvent, txUser);
     const now = api.nowIso();
+    if (record && ["REGISTERED", "WAITING"].includes(record.getString("status")) && Date.parse(txEvent.getString("abmeldefrist")) <= Date.parse(now)) throw new ApiError(409, "Abmeldefrist ist abgelaufen", { code: "CANCELLATION_DEADLINE_PASSED" });
     const cancelled = registrations.cancelRegistration(txApp, txEvent, txUser, record, now, notificationIds);
     result = cancelled.record;
     if (cancelled.previous) require(`${__hooks}/admin-service.js`).audit(txApp, txUser.id, txUser.id, "EVENT_CANCELLED", { eventId: txEvent.id, eventTitle: txEvent.getString("title"), previousStatus: cancelled.previous });
@@ -249,11 +261,17 @@ routerAdd("POST", "/api/bvhub/admin/events/{id}/participants", (e) => {
   const venue = api.venue($app, event.getString("venue"));
   if (!venue.getBool("active") || !venue.getString("checkoutRegion")) throw new ApiError(409, "Veranstaltungsort ist nicht konfiguriert", {});
   let result;
+  let blacklisted = false;
   const notificationIds = [];
   $app.runInTransaction((txApp) => {
+    const txAdmin = api.userRecord(txApp, admin.id);
     const txEvent = api.event(txApp, event.id);
     const txTarget = api.userRecord(txApp, target.id);
     const txVenue = api.venue(txApp, txEvent.getString("venue"));
+    require(`${__hooks}/user-deletion-service.js`).assertNotDeleting(txApp, txTarget.id);
+    if (!txAdmin.getBool("active") || !txAdmin.getBool("verified") || !["ADMIN", "SUPER_ADMIN"].includes(txAdmin.getString("role")) || !txTarget.getBool("active") || !txTarget.getBool("verified")) throw new ForbiddenError("Verwaltungszugriff nicht erlaubt");
+    if (registrations.isBlacklisted(txApp, txTarget.id)) { blacklisted = true; return; }
+    if (["CANCELLED", "COMPLETED"].includes(txEvent.getString("status")) || Date.parse(txEvent.getString("end")) <= Date.now() || !txVenue.getBool("active") || !txVenue.getString("checkoutRegion")) throw new ApiError(409, "Event ist nicht registrierbar", {});
     const current = txApp.findRecordsByFilter("event_registrations", `event = '${txEvent.id}' && user = '${txTarget.id}'`, "", 1, 0)[0] || null;
     if (current && current.getString("status") === "REGISTERED") {
       payments.ensurePaymentForRegistration(txApp, current, txTarget, txEvent);
@@ -268,8 +286,9 @@ routerAdd("POST", "/api/bvhub/admin/events/{id}/participants", (e) => {
     txApp.save(registration); result = registration;
     payments.ensurePaymentForRegistration(txApp, registration, txTarget, txEvent);
     registrations.queueNotification(txApp, registration, txTarget, txEvent, txVenue, "EVENT_ADMIN_ADDED", now, {}, notificationIds);
-    require(`${__hooks}/admin-service.js`).audit(txApp, admin.id, target.id, "PARTICIPANT_ADDED", { eventId: txEvent.id, eventTitle: txEvent.getString("title") });
+    require(`${__hooks}/admin-service.js`).audit(txApp, txAdmin.id, txTarget.id, "PARTICIPANT_ADDED", { eventId: txEvent.id, eventTitle: txEvent.getString("title") });
   });
+  if (blacklisted) return e.json(409, { message: "Benutzer ist für neue Anmeldungen gesperrt", data: { code: "USER_BLACKLISTED" } });
   registrations.deliverNotifications($app, notificationIds);
   return e.json(201, { registrationId: result.id, userId: target.id, status: result.getString("status") });
 }, $apis.requireAuth("users"));
@@ -287,13 +306,15 @@ routerAdd("DELETE", "/api/bvhub/admin/events/{id}/participants/{userId}", (e) =>
   let result = null;
   const notificationIds = [];
   $app.runInTransaction((txApp) => {
+    const txAdmin = api.userRecord(txApp, admin.id);
     const txEvent = api.event(txApp, event.id);
     const txTarget = api.userRecord(txApp, target.id);
+    if (!txAdmin.getBool("active") || !txAdmin.getBool("verified") || !["ADMIN", "SUPER_ADMIN"].includes(txAdmin.getString("role"))) throw new ForbiddenError("Verwaltungszugriff nicht erlaubt");
     const current = txApp.findRecordsByFilter("event_registrations", `event = '${txEvent.id}' && user = '${txTarget.id}'`, "", 1, 0)[0] || null;
     if (!current || current.getString("status") !== "REGISTERED") { result = current; return; }
     const now = api.nowIso();
     result = registrations.cancelRegistration(txApp, txEvent, txTarget, current, now, notificationIds, "EVENT_ADMIN_REMOVED").record;
-    require(`${__hooks}/admin-service.js`).audit(txApp, admin.id, target.id, "PARTICIPANT_REMOVED", { eventId: txEvent.id, eventTitle: txEvent.getString("title") });
+    require(`${__hooks}/admin-service.js`).audit(txApp, txAdmin.id, txTarget.id, "PARTICIPANT_REMOVED", { eventId: txEvent.id, eventTitle: txEvent.getString("title") });
   });
   registrations.deliverNotifications($app, notificationIds);
   return e.json(200, { status: result ? result.getString("status") : "CANCELLED" });

@@ -31,6 +31,10 @@ jobs:
         working-directory: frontend
         run: pnpm typecheck
 
+      - name: Check module boundaries
+        working-directory: frontend
+        run: pnpm check:boundaries
+
       - name: Tests
         working-directory: frontend
         run: pnpm test

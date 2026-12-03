@@ -1,4 +1,4 @@
-import AdminPaymentsView from "../app/components/AdminPaymentsView"
+import AdminPaymentsView from "../features/payments/components/AdminPaymentsView"
 import { usePaymentRealtime } from "../features/payments/hooks/usePayments"
 import { useNavigate } from "react-router-dom"
 

@@ -4,8 +4,8 @@ import { Badge } from "../app/components/ui/badge"
 import { Card } from "../app/components/ui/card"
 import { Button } from "../app/components/ui/button"
 import { Progress } from "../app/components/ui/progress"
-import { MemberDetailPopup } from "../app/components/shared/MemberDetailPopup"
-import { groupConfig, type Member } from "../app/components/shared/MemberTypes"
+import { MemberDetailPopup } from "../features/members/components/MemberDetailPopup"
+import { groupConfig, type Member } from "../features/members/types/view"
 import UserAvatar from "../features/profile/components/UserAvatar"
 import { isAdminRole } from "../features/auth/policy"
 import { useAuthUser } from "../features/auth/AuthProvider"
@@ -48,6 +48,8 @@ function registrationReason(
 ) {
   if (event.myRegistrationStatus === "REGISTERED")
     return t("events.registrationReason.alreadyRegistered")
+  if (event.registrationBlockedReason === "USER_BLACKLISTED")
+    return t("events.registrationReason.blacklisted")
   if (event.myRegistrationStatus === "WAITING")
     return t("events.registrationReason.waiting")
   if (event.status === "CANCELLED")

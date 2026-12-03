@@ -1,7 +1,7 @@
 {
   "name": "bvhub-frontend",
   "private": true,
-  "version": "1.7.0",
+  "version": "1.7.1",
   "type": "module",
   "packageManager": "pnpm@12.9.1",
   "scripts": {
@@ -10,7 +10,8 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "check": "corepack pnpm typecheck && corepack pnpm test && corepack pnpm build",
+    "check": "corepack pnpm typecheck && corepack pnpm check:boundaries && corepack pnpm test && corepack pnpm build",
+    "check:boundaries": "node scripts/check-boundaries.mjs",
     "format": "oxfmt"
   },
   "dependencies": {

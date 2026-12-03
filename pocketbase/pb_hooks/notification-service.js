@@ -49,6 +49,8 @@ function parsePayload(entry) {
 
 function subjectFor(kind) {
   return ({
+    BLACKLIST_ADDED: "Einschränkung der Veranstaltungsanmeldung",
+    ROLE_UPGRADE_BOARD_SUMMARY: "Mitgliedschaft: erlassene Gastgebühren",
     EVENT_REGISTRATION_CONFIRMED: "Anmeldung bestätigt",
     EVENT_REGISTRATION_CANCELLED: "Anmeldung storniert",
     EVENT_ADMIN_ADDED: "Du wurdest zu einem Event hinzugefügt",
@@ -74,6 +76,15 @@ function copyFor(kind) {
 }
 
 function renderHtml(kind, payload) {
+  if (kind === "BLACKLIST_ADDED") {
+    const rows = (Array.isArray(payload.items) ? payload.items : []).map((item) => `<li>${escapeHtml(item.eventTitle)} (${escapeHtml(formatDate(item.eventStart))}): von der Warteliste abgemeldet</li>`).join("");
+    const waiting = rows ? `<p>Die folgenden Wartelistenplätze wurden aufgehoben:</p><ul>${rows}</ul>` : "<p>Es bestanden keine Wartelistenplätze.</p>";
+    return `<h1>${escapeHtml(subjectFor(kind))}</h1><p>Sehr geehrte Damen und Herren,</p><p>für ${escapeHtml(payload.displayName)} wurde am ${escapeHtml(formatDate(payload.changedAt))} um ${escapeHtml(formatTime(payload.changedAt))} (Europe/Berlin) die Gruppe Blacklist eingetragen. Neue Veranstaltungsanmeldungen und neue Wartelistenplätze sind damit nicht möglich. Bereits bestätigte Teilnahmen und die zugehörigen Zahlungen bleiben bestehen; eine Abmeldung nach den geltenden Regeln bleibt möglich.</p>${waiting}<p>Mit freundlichen Grüßen<br>bvHub</p>`;
+  }
+  if (kind === "ROLE_UPGRADE_BOARD_SUMMARY") {
+    const rows = (Array.isArray(payload.items) ? payload.items : []).map((item) => `<tr><td>${escapeHtml(item.eventTitle)}<br>${escapeHtml(formatDate(item.eventStart))}</td><td>${escapeHtml(formatDate(item.registeredAt))} ${escapeHtml(formatTime(item.registeredAt))}</td><td>${escapeHtml(item.originalAmountCents)} Cent / ${escapeHtml(item.originalStatus)}</td><td>${item.waived ? "0 Cent / PAID (Mitgliedschaft)" : "Unverändert (bereits bezahlt)"}</td></tr>`).join("");
+    return `<h1>Mitgliedschaft: erlassene Gastgebühren</h1><p>Mitglied: ${escapeHtml(payload.displayName)} (${escapeHtml(payload.userId)})</p><p>Rolle: ${escapeHtml(payload.previousRole)} → ${escapeHtml(payload.role)}. Bearbeitet von ${escapeHtml(payload.administratorName)} (${escapeHtml(payload.administratorId)}) am ${escapeHtml(formatDate(payload.changedAt))} um ${escapeHtml(formatTime(payload.changedAt))} Uhr.</p><p>Vorgang: ${escapeHtml(payload.operationId)}. Monat: ${escapeHtml(payload.month)} (Europe/Berlin, nach Veranstaltungsdatum). Erlassen: ${escapeHtml(payload.waivedCount)} Zahlung(en), ${escapeHtml(payload.waivedAmountCents)} Cent.</p><table border="1" cellpadding="6" cellspacing="0"><thead><tr><th>Veranstaltung</th><th>Anmeldung</th><th>Vorher</th><th>Nachher</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }
   const title = escapeHtml(payload.eventTitle || "Event");
   const venue = escapeHtml(payload.venue || "-");
   const venueDescription = escapeHtml(payload.venueDescription || "");
@@ -90,8 +101,38 @@ function send(entry) {
   const payload = parsePayload(entry);
   const meta = $app.settings().meta;
   const recipient = entry.getString("recipient");
-  const message = new MailerMessage({ from: { address: meta.senderAddress, name: meta.senderName }, to: [{ address: recipient }], subject: `bvHub · ${subjectFor(entry.getString("kind"))}`, html: renderHtml(entry.getString("kind"), payload) });
+  const kind = entry.getString("kind");
+  const bcc = kind === "BLACKLIST_ADDED" ? [{ address: entry.getString("bccRecipient") }] : [];
+  if (kind === "BLACKLIST_ADDED" && (!bcc[0].address || recipient !== "vorstand@bv-erlangen2025.de")) throw new Error("Invalid Blacklist notification recipients");
+  const message = new MailerMessage({ from: { address: meta.senderAddress, name: meta.senderName }, to: [{ address: recipient }], bcc, subject: `bvHub · ${subjectFor(kind)}`, html: renderHtml(kind, payload) });
   $app.newMailClient().send(message);
+}
+
+function deliverBoard(app, id) {
+  const kind = app.findRecordById("notification_outbox", id).getString("kind");
+  if (!["ROLE_UPGRADE_BOARD_SUMMARY", "BLACKLIST_ADDED"].includes(kind)) return;
+  const now = new Date();
+  const lease = $security.randomStringWithAlphabet(24, "abcdefghijklmnopqrstuvwxyz0123456789");
+  const stale = new Date(now.getTime() - 10 * 60 * 1000).toISOString();
+  try {
+    const claimed = app.db().newQuery("UPDATE notification_outbox SET attempts = CASE WHEN status = 'PENDING' THEN attempts ELSE attempts + 1 END, status = 'PROCESSING', processingStartedAt = {:now}, leaseToken = {:lease} WHERE id = {:id} AND kind = {:kind} AND (status = 'PENDING' OR attempts < {:max}) AND (((status = 'PENDING' OR status = 'FAILED') AND nextAttemptAt <= {:now}) OR (status = 'PROCESSING' AND processingStartedAt <= {:stale}))")
+      .bind({ id, kind, max: MAX_ATTEMPTS, now: now.toISOString(), stale, lease }).execute().rowsAffected();
+    if (!claimed) return;
+    const entry = app.findRecordById("notification_outbox", id);
+    try {
+      send(entry);
+      app.db().newQuery("UPDATE notification_outbox SET status = 'SENT', sentAt = {:now}, lastError = '', processingStartedAt = '', leaseToken = '', nextAttemptAt = '' WHERE id = {:id} AND leaseToken = {:lease} AND status = 'PROCESSING'")
+        .bind({ id, lease, now: new Date().toISOString() }).execute();
+    } catch (error) {
+      const message = String(error && error.message || error).slice(0, 500);
+      const next = entry.getInt("attempts") >= MAX_ATTEMPTS ? "" : new Date(Date.now() + retryDelayMinutes(entry.getInt("attempts")) * 60 * 1000).toISOString();
+      app.db().newQuery("UPDATE notification_outbox SET status = 'FAILED', lastError = {:message}, nextAttemptAt = {:next}, processingStartedAt = '', leaseToken = '' WHERE id = {:id} AND leaseToken = {:lease} AND status = 'PROCESSING'")
+        .bind({ id, lease, message, next }).execute();
+      app.logger().error("[bvhub notifications] board email failed", "notificationId", id, "err", message);
+    }
+  } catch (error) {
+    app.logger().error("[bvhub notifications] board delivery failed", "notificationId", id, "err", String(error));
+  }
 }
 
 function deliver(app, id) {
@@ -127,4 +168,4 @@ function deliver(app, id) {
 
 function retryDelayMinutes(attempts) { return RETRY_MINUTES[Math.min(Math.max(attempts - 1, 0), RETRY_MINUTES.length - 1)]; }
 
-module.exports = { MAX_ATTEMPTS, send, deliver, retryDelayMinutes, subjectFor, renderHtml, berlinDate };
+module.exports = { MAX_ATTEMPTS, send, deliver, deliverBoard, retryDelayMinutes, subjectFor, renderHtml, berlinDate };

@@ -1,4 +1,4 @@
-import type { Member } from "../../app/components/shared/MemberTypes"
+import type { Member } from "./types/view"
 
 export type MemberSortKey = "displayName" | "firstName" | "lastName" | "created"
 export type MemberSort = { key: MemberSortKey; direction: "asc" | "desc" }

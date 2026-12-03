@@ -1,5 +1,5 @@
 const MANAGED_ROLES = ["GUEST", "MEMBER"];
-const MANAGED_GROUPS = ["Member ER", "Member NUE", "Guest"];
+const MANAGED_GROUPS = ["Member ER", "Member NUE", "Guest", "Blacklist"];
 
 function pathId(e) {
   const value = e.request && typeof e.request.pathValue === "function" ? e.request.pathValue("id") : "";
@@ -29,15 +29,28 @@ function findUser(app, id) {
 }
 
 function groupRecords(app) {
-  return app.findRecordsByFilter("groups", "active = true", "name", 100, 0)
-    .filter((group) => MANAGED_GROUPS.includes(group.getString("name")));
+  const managed = [];
+  for (let offset = 0; ; offset += 100) {
+    const page = app.findRecordsByFilter("groups", "active = true", "name", 100, offset);
+    managed.push(...page.filter((group) => MANAGED_GROUPS.includes(group.getString("name"))));
+    if (page.length < 100) return managed;
+  }
+}
+
+function groupAssignments(app, userId) {
+  const assignments = [];
+  for (let offset = 0; ; offset += 100) {
+    const page = app.findRecordsByFilter("user_groups", "user = {:user}", "id", 100, offset, { user: userId });
+    assignments.push(...page);
+    if (page.length < 100) return assignments;
+  }
 }
 
 function groupsFor(app, userId) {
   const allowed = new Map(groupRecords(app).map((group) => [group.id, group]));
   // Legacy user_groups collections don't necessarily have created/updated
   // autodate fields. The unique (user, group) index makes ordering irrelevant.
-  return app.findRecordsByFilter("user_groups", `user = '${userId}'`, "", 100, 0)
+  return groupAssignments(app, userId)
     .map((assignment) => {
       const group = allowed.get(assignment.getString("group"));
       if (!group) return null;
@@ -141,7 +154,7 @@ function memberCardDto(app, user) {
   };
 }
 
-function audit(app, actorId, targetId, eventType, metadata) {
+function audit(app, actorId, targetId, eventType, metadata, idempotencyKey) {
   if (eventType !== "USER_DELETION_REQUESTED") require(`${__hooks}/user-deletion-service.js`).assertNotDeleting(app, targetId);
   const collection = app.findCollectionByNameOrId("audit_events");
   const record = new Record(collection);
@@ -149,7 +162,9 @@ function audit(app, actorId, targetId, eventType, metadata) {
   record.set("actorUser", actorId);
   record.set("targetUser", targetId);
   if (metadata !== undefined) record.set("metadata", JSON.stringify(metadata));
+  if (idempotencyKey) record.set("idempotencyKey", idempotencyKey);
   app.save(record);
+  return record;
 }
 
 function targetGroupIds(app, value) {
@@ -163,4 +178,4 @@ function targetGroupIds(app, value) {
   return value;
 }
 
-module.exports = { MANAGED_GROUPS, MANAGED_ROLES, body, actor, findUser, groupRecords, groupsFor, userDto, memberDetailDto, memberCardDto, audit, targetGroupIds, pathId, createPayload };
+module.exports = { MANAGED_GROUPS, MANAGED_ROLES, body, actor, findUser, groupRecords, groupAssignments, groupsFor, userDto, memberDetailDto, memberCardDto, audit, targetGroupIds, pathId, createPayload };

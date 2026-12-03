@@ -49,10 +49,13 @@ stop_server() {
 }
 
 legacy_migrations="$data_dir/legacy_migrations"
+full_migrations="$data_dir/full_migrations"
 mkdir -p "$legacy_migrations"
+mkdir -p "$full_migrations"
 for migration in "$pb_dir"/pb_migrations/*.js; do
+  cp "$migration" "$full_migrations/"
   case "$(basename "$migration")" in
-    1790400000_add_event_guest_fee.js|1790400010_create_payments.js|1790400020_relax_payment_purpose.js|1790500000_normalize_user_emails.js|1790900000_user_deletion.js|1790900010_deleted_participant_public_name.js) continue ;;
+    1790400000_add_event_guest_fee.js|1790400010_create_payments.js|1790400020_relax_payment_purpose.js|1790500000_normalize_user_emails.js|1790900000_user_deletion.js|1790900010_deleted_participant_public_name.js|179210*.js|179220*.js) continue ;;
   esac
   cp "$migration" "$legacy_migrations/"
 done
@@ -65,8 +68,8 @@ PB_TEST_SUPERUSER_EMAIL="$test_email" \
 PB_TEST_SUPERUSER_PASSWORD="$test_password" \
 node "$repo_root/scripts/pocketbase-integration.mjs"
 stop_server
-(cd "$pb_dir" && "$binary" migrate up --dir="$data_dir" --migrationsDir="$pb_dir/pb_migrations" --hooksDir="$pb_dir/pb_hooks") >/dev/null
-start_server "$data_dir/server.log"
+(cd "$pb_dir" && "$binary" migrate up --dir="$data_dir" --migrationsDir="$full_migrations" --hooksDir="$pb_dir/pb_hooks") >/dev/null
+start_server "$data_dir/server.log" "$full_migrations"
 
 PB_TEST_URL="http://127.0.0.1:$port" \
 PB_TEST_SUPERUSER_EMAIL="$test_email" \

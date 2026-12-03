@@ -10,7 +10,7 @@ export function useMyPayments() {
 }
 
 export function usePayment(id: string | undefined) {
-  return useQuery({ queryKey: paymentKeys.detail(id ?? ""), queryFn: () => api.getPayment(id as string), enabled: Boolean(id) })
+  return useQuery({ queryKey: paymentKeys.detail(id ?? ""), queryFn: () => api.getPayment(id as string), enabled: Boolean(id), refetchInterval: 15_000, refetchIntervalInBackground: true })
 }
 
 export function useAdminPaymentSummary(showAll = false) {

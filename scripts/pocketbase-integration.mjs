@@ -1,12 +1,26 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import net from "node:net";
+import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
 const dashboardTime = require("../pocketbase/pb_hooks/dashboard-statistics-service.js");
 const paymentService = require("../pocketbase/pb_hooks/payment-service.js");
+const notificationService = require("../pocketbase/pb_hooks/notification-service.js");
+const adminService = require("../pocketbase/pb_hooks/admin-service.js");
 const announcementService = require("../pocketbase/pb_hooks/announcement-service.js");
+globalThis.__hooks = new URL("../pocketbase/pb_hooks", import.meta.url).pathname;
+const membershipUpgrade = require("../pocketbase/pb_hooks/membership-upgrade-service.js");
+const manyGroups = [...Array.from({ length: 100 }, (_, index) => `A${String(index).padStart(3, "0")}`), "Blacklist"];
+assert.deepEqual(adminService.groupRecords({ findRecordsByFilter: (_collection, _filter, _sort, limit, offset) => manyGroups.slice(offset, offset + limit).map((name) => ({ getString: () => name })) }).map((group) => group.getString("name")), ["Blacklist"], "managed groups remain visible after the first database page");
+const escapedBlacklistMail = notificationService.renderHtml("BLACKLIST_ADDED", { displayName: "<script>alert(1)</script>", changedAt: "2026-12-01T12:00:00.000Z", items: [{ eventTitle: "<b>Unsafe</b>", eventStart: "2099-07-01T16:00:00.000Z" }] });
+assert.match(escapedBlacklistMail, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+assert.match(escapedBlacklistMail, /&lt;b&gt;Unsafe&lt;\/b&gt;/);
+assert.doesNotMatch(escapedBlacklistMail, /<script>|<b>Unsafe<\/b>/);
+assert.deepEqual(membershipUpgrade.monthAt(new Date("2026-12-31T23:30:00.000Z")), { key: "2027-01", start: "2026-12-31T23:00:00.000Z", end: "2027-01-31T23:00:00.000Z" }, "Berlin month changes before UTC month on New Year's Eve");
+assert.deepEqual(membershipUpgrade.monthAt(new Date("2024-03-15T12:00:00.000Z")), { key: "2024-03", start: "2024-02-29T23:00:00.000Z", end: "2024-03-31T22:00:00.000Z" }, "leap year and spring DST define left-closed right-open month");
+assert.deepEqual(membershipUpgrade.monthAt(new Date("2024-10-27T01:30:00.000Z")), { key: "2024-10", start: "2024-09-30T22:00:00.000Z", end: "2024-10-31T23:00:00.000Z" }, "autumn DST preserves October month bounds");
 
 assert.equal(
   announcementService.idOf({ request: { pathValue: () => "ny30ikx3qywkcw7", url: { path: "/api/bvhub/me/announcements/ny30ikx3qywkcw7/read" } } }),
@@ -93,6 +107,11 @@ async function request(method, path, { token, body, form, headers } = {}) {
 function expectStatus(result, expected, label) {
   assert.equal(result.status, expected, `${label}: ${result.status} ${result.text}`);
   return result.data;
+}
+
+async function upgradeMember(userId, token) {
+  const preview = expectStatus(await request("GET", `/api/bvhub/admin/users/${userId}/role-change-preview?role=MEMBER`, { token }), 200, "preview member upgrade");
+  return request("PATCH", `/api/bvhub/admin/users/${userId}/role`, { token, body: { role: "MEMBER", confirmation: "ROLE_CHANGE", month: preview.month, previewFingerprint: preview.previewFingerprint, idempotencyKey: randomUUID() } });
 }
 
 async function paymentsForRegistration(registrationId, rootToken) {
@@ -189,11 +208,13 @@ expectStatus(await request("PATCH", "/api/settings", {
 }), 200, "isolate registration rate limit test");
 
 const smtpMessages = [];
+const smtpEnvelopes = [];
 const smtpServer = net.createServer((socket) => {
   socket.setEncoding("utf8");
   let smtpBuffer = "";
   let smtpDataMode = false;
   let smtpMessage = "";
+  let recipients = [];
   socket.write("220 bvhub-integration.test ESMTP\r\n");
   socket.on("data", (chunk) => {
     smtpBuffer += chunk;
@@ -203,6 +224,8 @@ const smtpServer = net.createServer((socket) => {
       if (smtpDataMode) {
         if (line === ".") {
           smtpMessages.push(smtpMessage);
+          smtpEnvelopes.push(recipients);
+          recipients = [];
           smtpMessage = "";
           smtpDataMode = false;
           socket.write("250 2.0.0 Accepted\r\n");
@@ -212,6 +235,7 @@ const smtpServer = net.createServer((socket) => {
         continue;
       }
       const command = line.toUpperCase();
+      if (command.startsWith("RCPT TO:")) recipients.push(line.slice(8).replace(/[<>]/g, "").trim().toLowerCase());
       if (command.startsWith("DATA")) socket.write("354 End data with <CRLF>.<CRLF>\r\n");
       else if (command.startsWith("QUIT")) socket.write("221 2.0.0 Bye\r\n");
       else if (command.startsWith("EHLO") || command.startsWith("HELO")) socket.write("250-bvhub-integration.test\r\n250 OK\r\n");
@@ -521,6 +545,13 @@ const secondCode = otpCode(await waitForMail(secondBefore));
 expectStatus(await request("POST", "/api/collections/users/auth-with-otp", { body: { otpId: stale.otpId, password: secondCode } }), 400, "mismatched OTP id and code rejected");
 expectStatus(await request("POST", "/api/collections/users/auth-with-otp", { body: { otpId: stale.otpId, password: stale.code } }), 400, "reused OTP rejected");
 
+const otpUnknown = await request("POST", "/api/collections/users/request-otp", { body: { email: "unknown@example.test" } });
+for (const account of [admin, superAdmin]) {
+  const result = await request("POST", "/api/collections/users/request-otp", { body: { email: account.email } });
+  assert.equal(result.status, otpUnknown.status, "privileged OTP status must match unknown account");
+  assert.deepEqual(Object.keys(result.data || {}).sort(), Object.keys(otpUnknown.data || {}).sort(), "privileged OTP response shape must not enumerate role");
+}
+
 const rateLimitSettings = expectStatus(await request("GET", "/api/settings", { token: rootToken }), 200, "read rate limit settings");
 expectStatus(await request("PATCH", "/api/settings", {
   token: rootToken,
@@ -799,6 +830,9 @@ expectStatus(await request("GET", `/api/bvhub/me/payments/${adminGuestPayment.id
 expectStatus(await request("POST", "/api/collections/payments/records", { token: guestLoginToken, body: { registration: adminAdded.registrationId } }), 403, "guest cannot create payment directly");
 expectStatus(await request("PATCH", `/api/collections/payments/records/${adminGuestPayment.id}`, { token: guestLoginToken, body: { status: "PAID" } }), 403, "guest cannot mutate payment collection directly");
 expectStatus(await request("DELETE", `/api/collections/payments/records/${adminGuestPayment.id}`, { token: guestLoginToken }), 403, "guest cannot delete payment directly");
+expectStatus(await request("POST", "/api/collections/event_registrations/records", { token: guestLoginToken, body: { event: validEvent.id, user: guest.id, status: "REGISTERED" } }), 403, "guest cannot create registration directly");
+expectStatus(await request("PATCH", `/api/collections/event_registrations/records/${adminAdded.registrationId}`, { token: guestLoginToken, body: { status: "REGISTERED" } }), 403, "guest cannot edit registration directly");
+expectStatus(await request("DELETE", `/api/collections/event_registrations/records/${adminAdded.registrationId}`, { token: guestLoginToken }), 403, "guest cannot delete registration directly");
 for (const [label, token] of [["guest", guestLoginToken], ["member", memberLoginToken]]) {
   expectStatus(await request("PATCH", `/api/bvhub/admin/payments/${adminGuestPayment.id}/status`, { token, body: { status: "PAID" } }), 403, `${label} cannot change payment status`);
 }
@@ -821,9 +855,7 @@ const secondGuestPayment = (await paymentsForRegistration(secondAdminAdded.regis
 assert.equal(secondGuestPayment.amountCents, 500, "new payment uses the updated event fee");
 assert.equal(secondGuestPayment.status, "UNPAID");
 assert.equal(secondGuestPayment.purpose, `EVT-${validEvent.id}-PAY-${paymentPurposeNames.paymentGuest}`, "later payments use the current display name format");
-expectStatus(await request("PATCH", `/api/bvhub/admin/users/${paymentGuest.id}/role`, {
-  token: superLogin.token, body: { role: "MEMBER", confirmation: "ROLE_CHANGE" },
-}), 200, "payment guest later becomes a member");
+expectStatus(await upgradeMember(paymentGuest.id, superLogin.token), 200, "payment guest later becomes a member");
 const paymentAfterRoleChange = (await paymentsForRegistration(secondAdminAdded.registrationId, rootToken))[0];
 assert.equal(paymentAfterRoleChange.roleSnapshot, "GUEST", "role changes do not rewrite payment role snapshot");
 assert.equal(paymentAfterRoleChange.amountCents, 500, "role changes do not rewrite payment amount snapshot");
@@ -837,6 +869,8 @@ assert.match(await waitForMail(adminRemoveMailBefore), /abgemeldet/);
 const inactivePaidPayment = (await paymentsForRegistration(adminAdded.registrationId, rootToken))[0];
 assert.equal(inactivePaidPayment.active, false, "cancellation deactivates payment without deleting it");
 assert.equal(inactivePaidPayment.status, "PAID", "cancellation preserves paid status");
+expectStatus(await request("GET", `/api/bvhub/me/payments/${inactivePaidPayment.id}`, { token: guestLoginToken }), 410, "cancelled payment link is unavailable");
+expectStatus(await request("PATCH", `/api/bvhub/admin/payments/${inactivePaidPayment.id}/status`, { token: adminLogin.token, body: { status: "UNPAID" } }), 409, "admin cannot reopen cancelled payment");
 const adminParticipantOutbox = expectStatus(await request("GET", `/api/collections/notification_outbox/records?filter=${encodeURIComponent(`registration = "${adminAdded.registrationId}"`)}`, { token: rootToken }), 200, "admin participant notification outbox");
 assert.deepEqual(adminParticipantOutbox.items.map((item) => item.kind).sort(), ["EVENT_ADMIN_ADDED", "EVENT_ADMIN_REMOVED"].sort());
 const adminReaddMailBefore = smtpMessages.length;
@@ -850,6 +884,175 @@ assert.equal(reactivatedPayment.status, "PAID", "reactivation does not reset pai
 assert.equal(reactivatedPayment.amountCents, 380, "reactivation does not update amount snapshot");
 const paymentSummary = expectStatus(await request("GET", "/api/bvhub/admin/payment-summary", { token: adminLogin.token }), 200, "admin reads compact payment summary");
 assert.ok(paymentSummary.items.some((item) => item.eventId === validEvent.id && item.totalPayments >= 2));
+
+const upgradeGuest = expectStatus(await request("POST", "/api/collections/users/records", { token: rootToken, body: { ...userBody("upgrade-guest@example.test", "GUEST"), displayName: "Upgrade Guest" } }), 200, "seed upgrade guest");
+const upgradeGuestToken = expectStatus(await request("POST", `/api/collections/users/impersonate/${upgradeGuest.id}`, { token: rootToken, body: { duration: 300 } }), 200, "authenticate upgrade guest").token;
+const upgradeStart = new Date(Date.now() + 10 * 60 * 1000);
+const upgradeEventBody = { ...eventPayload, title: "Member upgrade fee A", start: upgradeStart.toISOString(), end: new Date(upgradeStart.getTime() + 60 * 60 * 1000).toISOString(), abmeldefrist: new Date(upgradeStart.getTime() - 60 * 1000).toISOString(), guestFeeCents: 380, status: "OPEN_TO_ALL", published: true };
+const upgradeEventA = expectStatus(await request("POST", "/api/bvhub/admin/events", { token: adminLogin.token, body: upgradeEventBody }), 201, "create current-month upgrade event");
+const upgradeRegistrationA = expectStatus(await request("POST", `/api/bvhub/events/${upgradeEventA.id}/registrations`, { token: upgradeGuestToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "guest registers before upgrade");
+const upgradePaymentA = (await paymentsForRegistration(upgradeRegistrationA.id, rootToken))[0];
+assert.equal(upgradePaymentA.amountCents, 380);
+assert.equal(upgradePaymentA.status, "UNPAID");
+const staleUpgradePreview = expectStatus(await request("GET", `/api/bvhub/admin/users/${upgradeGuest.id}/role-change-preview?role=MEMBER`, { token: adminLogin.token }), 200, "preview guest upgrade before another registration");
+assert.equal(staleUpgradePreview.waivedCount, 1);
+expectStatus(await request("GET", `/api/bvhub/admin/users/${upgradeGuest.id}/role-change-preview?role=MEMBER`, { token: upgradeGuestToken }), 403, "guest cannot preview upgrade");
+const upgradeEventB = expectStatus(await request("POST", "/api/bvhub/admin/events", { token: adminLogin.token, body: { ...upgradeEventBody, title: "Member upgrade fee B" } }), 201, "create second current-month upgrade event");
+const upgradeRegistrationB = expectStatus(await request("POST", `/api/bvhub/events/${upgradeEventB.id}/registrations`, { token: upgradeGuestToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "guest registers second event");
+const paidUpgradeEvent = expectStatus(await request("POST", "/api/bvhub/admin/events", { token: adminLogin.token, body: { ...upgradeEventBody, title: "Already paid guest event" } }), 201, "create paid guest event");
+const paidUpgradeRegistration = expectStatus(await request("POST", `/api/bvhub/events/${paidUpgradeEvent.id}/registrations`, { token: upgradeGuestToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "guest registers paid event");
+const paidUpgradePayment = (await paymentsForRegistration(paidUpgradeRegistration.id, rootToken))[0];
+const confirmedPaidPayment = expectStatus(await request("PATCH", `/api/bvhub/admin/payments/${paidUpgradePayment.id}/status`, { token: adminLogin.token, body: { status: "PAID" } }), 200, "administrator confirms genuine payment");
+const otherFeeEvent = expectStatus(await request("POST", "/api/bvhub/admin/events", { token: adminLogin.token, body: { ...upgradeEventBody, title: "Other guest fee", guestFeeCents: 500 } }), 201, "create nonstandard fee event");
+const otherFeeRegistration = expectStatus(await request("POST", `/api/bvhub/events/${otherFeeEvent.id}/registrations`, { token: upgradeGuestToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "guest registers nonstandard fee event");
+const nextMonthStart = new Date(Date.parse(membershipUpgrade.monthAt(new Date()).end) + 4 * 24 * 60 * 60 * 1000);
+const nextMonthEvent = expectStatus(await request("POST", "/api/bvhub/admin/events", { token: adminLogin.token, body: { ...upgradeEventBody, title: "Next month guest event", start: nextMonthStart.toISOString(), end: new Date(nextMonthStart.getTime() + 60 * 60 * 1000).toISOString(), abmeldefrist: new Date(nextMonthStart.getTime() - 60 * 1000).toISOString() } }), 201, "create next month fee event");
+const nextMonthRegistration = expectStatus(await request("POST", `/api/bvhub/events/${nextMonthEvent.id}/registrations`, { token: upgradeGuestToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "guest registers next month event before role change");
+const upgradeBody = { role: "MEMBER", confirmation: "ROLE_CHANGE", month: staleUpgradePreview.month, previewFingerprint: staleUpgradePreview.previewFingerprint, idempotencyKey: randomUUID() };
+expectStatus(await request("PATCH", `/api/bvhub/admin/users/${upgradeGuest.id}/role`, { token: adminLogin.token, body: upgradeBody }), 409, "stale preview cannot silently add a fee");
+assert.equal((await paymentsForRegistration(upgradeRegistrationA.id, rootToken))[0].status, "UNPAID", "stale preview leaves fee unchanged");
+const currentUpgradePreview = expectStatus(await request("GET", `/api/bvhub/admin/users/${upgradeGuest.id}/role-change-preview?role=MEMBER`, { token: adminLogin.token }), 200, "refresh member upgrade preview");
+assert.equal(currentUpgradePreview.waivedCount, 2);
+assert.equal(currentUpgradePreview.waivedAmountCents, 760);
+assert.equal(currentUpgradePreview.alreadyPaidCount, 1, "preview lists a genuine receipt separately");
+assert.equal(currentUpgradePreview.items.length, 3, "preview excludes nonstandard and next month fees");
+const beforeBoardMail = smtpMessages.length;
+const confirmedUpgradeBody = { ...upgradeBody, month: currentUpgradePreview.month, previewFingerprint: currentUpgradePreview.previewFingerprint };
+const upgradedGuest = expectStatus(await request("PATCH", `/api/bvhub/admin/users/${upgradeGuest.id}/role`, { token: adminLogin.token, body: confirmedUpgradeBody }), 200, "upgrade guest and waive both fees atomically");
+assert.equal(upgradedGuest.waivedCount, 2);
+for (const registration of [upgradeRegistrationA, upgradeRegistrationB]) {
+  const payment = (await paymentsForRegistration(registration.id, rootToken))[0];
+  assert.equal(payment.status, "PAID");
+  assert.equal(payment.amountCents, 0);
+  assert.equal(payment.paymentRequired, false);
+  assert.equal(payment.settlementReason, "MEMBER_WAIVER");
+  assert.equal(payment.waiverOperationId, upgradedGuest.operationId);
+  assert.ok(!payment.paidAt, "waiver does not invent a payment date");
+  expectStatus(await request("PATCH", `/api/bvhub/admin/payments/${payment.id}/status`, { token: adminLogin.token, body: { status: "UNPAID" } }), 409, "admin cannot reopen waived fee");
+}
+const boardMail = await waitForMail(beforeBoardMail);
+assert.match(boardMail, /vorstand@bv-erlangen2025.de/i, "board mail targets the fixed recipient");
+assert.match(boardMail, /Member upgrade fee A/);
+assert.match(boardMail, /Member upgrade fee B/);
+assert.deepEqual(expectStatus(await request("PATCH", `/api/bvhub/admin/users/${upgradeGuest.id}/role`, { token: adminLogin.token, body: confirmedUpgradeBody }), 200, "lost response retry returns prior result"), upgradedGuest);
+const boardTasks = expectStatus(await request("GET", `/api/collections/notification_outbox/records?filter=${encodeURIComponent(`operationId = "${upgradedGuest.operationId}"`)}`, { token: rootToken }), 200, "read board task");
+assert.equal(boardTasks.totalItems, 1, "one role change creates one board task");
+assert.equal(boardTasks.items[0].status, "SENT");
+assert.equal((await paymentsForRegistration(upgradeRegistrationA.id, rootToken))[0].id, upgradePaymentA.id, "waiver preserves original payment link");
+const paidAfterUpgrade = (await paymentsForRegistration(paidUpgradeRegistration.id, rootToken))[0];
+assert.equal(paidAfterUpgrade.amountCents, 380, "real collected amount is preserved");
+assert.equal(paidAfterUpgrade.paidAt, confirmedPaidPayment.paidAt, "actual paid timestamp remains unchanged");
+assert.equal(paidAfterUpgrade.paidBy, confirmedPaidPayment.paidBy.id, "actual collector remains unchanged");
+assert.equal((await paymentsForRegistration(otherFeeRegistration.id, rootToken))[0].amountCents, 500, "nonstandard fee is outside waiver scope");
+assert.equal((await paymentsForRegistration(nextMonthRegistration.id, rootToken))[0].status, "UNPAID", "next month remains outside the Berlin role-change month");
+expectStatus(await request("PATCH", `/api/bvhub/admin/users/${upgradeGuest.id}/role`, { token: adminLogin.token, body: { role: "GUEST", confirmation: "ROLE_CHANGE" } }), 200, "downgrade does not retroactively create guest debt");
+assert.equal((await paymentsForRegistration(upgradeRegistrationA.id, rootToken))[0].amountCents, 0, "downgrade leaves prior waiver audit intact");
+expectStatus(await request("DELETE", `/api/bvhub/admin/events/${upgradeEventA.id}/participants/${upgradeGuest.id}`, { token: adminLogin.token }), 200, "cancel waived registration before a new attendance cycle");
+const readdedUpgrade = expectStatus(await request("POST", `/api/bvhub/admin/events/${upgradeEventA.id}/participants`, { token: adminLogin.token, body: { userId: upgradeGuest.id } }), 201, "new guest attendance cycle recalculates fee");
+assert.equal(readdedUpgrade.registrationId, upgradeRegistrationA.id);
+const newCyclePayment = (await paymentsForRegistration(upgradeRegistrationA.id, rootToken))[0];
+assert.equal(newCyclePayment.id, upgradePaymentA.id);
+assert.equal(newCyclePayment.status, "UNPAID");
+assert.equal(newCyclePayment.amountCents, 380);
+const repeatPreview = expectStatus(await request("GET", `/api/bvhub/admin/users/${upgradeGuest.id}/role-change-preview?role=MEMBER`, { token: adminLogin.token }), 200, "second upgrade previews the new guest cycle");
+const repeatUpgrade = expectStatus(await request("PATCH", `/api/bvhub/admin/users/${upgradeGuest.id}/role`, { token: adminLogin.token, body: { role: "MEMBER", confirmation: "ROLE_CHANGE", month: repeatPreview.month, previewFingerprint: repeatPreview.previewFingerprint, idempotencyKey: randomUUID() } }), 200, "second upgrade waives new guest cycle once");
+assert.equal(repeatUpgrade.waivedCount, 1);
+assert.equal((await paymentsForRegistration(upgradeRegistrationA.id, rootToken))[0].amountCents, 0);
+
+const zeroFeeGuest = expectStatus(await request("POST", "/api/collections/users/records", { token: rootToken, body: { ...userBody("upgrade-zero@example.test", "GUEST"), displayName: "Zero Fee Upgrade Guest" } }), 200, "seed guest without payments");
+const zeroPreview = expectStatus(await request("GET", `/api/bvhub/admin/users/${zeroFeeGuest.id}/role-change-preview?role=MEMBER`, { token: adminLogin.token }), 200, "preview zero-fee upgrade");
+assert.equal(zeroPreview.waivedCount, 0);
+const zeroUpgrade = expectStatus(await request("PATCH", `/api/bvhub/admin/users/${zeroFeeGuest.id}/role`, { token: adminLogin.token, body: { role: "MEMBER", confirmation: "ROLE_CHANGE", month: zeroPreview.month, previewFingerprint: zeroPreview.previewFingerprint, idempotencyKey: randomUUID() } }), 200, "confirm zero-fee upgrade");
+assert.equal(zeroUpgrade.waivedCount, 0);
+const zeroTask = expectStatus(await request("GET", `/api/collections/notification_outbox/records?filter=${encodeURIComponent(`operationId = "${zeroUpgrade.operationId}"`)}`, { token: rootToken }), 200, "check zero-fee notification task");
+assert.equal(zeroTask.totalItems, 0, "no board notice is created for zero waived fees");
+
+const raceGuest = expectStatus(await request("POST", "/api/collections/users/records", { token: rootToken, body: { ...userBody("upgrade-race@example.test", "GUEST"), displayName: "Race Upgrade Guest" } }), 200, "seed role and registration race guest");
+const raceToken = expectStatus(await request("POST", `/api/collections/users/impersonate/${raceGuest.id}`, { token: rootToken, body: { duration: 300 } }), 200, "authenticate race guest").token;
+const raceEvent = expectStatus(await request("POST", "/api/bvhub/admin/events", { token: adminLogin.token, body: { ...upgradeEventBody, title: "Role registration race" } }), 201, "create race event");
+const racePreview = expectStatus(await request("GET", `/api/bvhub/admin/users/${raceGuest.id}/role-change-preview?role=MEMBER`, { token: adminLogin.token }), 200, "preview role registration race");
+const raceBody = { role: "MEMBER", confirmation: "ROLE_CHANGE", month: racePreview.month, previewFingerprint: racePreview.previewFingerprint, idempotencyKey: randomUUID() };
+const [raceRegistrationResponse, raceUpgradeResponse] = await Promise.all([
+  request("POST", `/api/bvhub/events/${raceEvent.id}/registrations`, { token: raceToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }),
+  request("PATCH", `/api/bvhub/admin/users/${raceGuest.id}/role`, { token: adminLogin.token, body: raceBody }),
+]);
+assert.ok([201, 401].includes(raceRegistrationResponse.status), `race registration result: ${raceRegistrationResponse.status}`);
+assert.ok([200, 409].includes(raceUpgradeResponse.status), `race upgrade result: ${raceUpgradeResponse.status}`);
+if (raceUpgradeResponse.status === 409) {
+  const fresh = expectStatus(await request("GET", `/api/bvhub/admin/users/${raceGuest.id}/role-change-preview?role=MEMBER`, { token: adminLogin.token }), 200, "refresh race preview");
+  expectStatus(await request("PATCH", `/api/bvhub/admin/users/${raceGuest.id}/role`, { token: adminLogin.token, body: { ...raceBody, month: fresh.month, previewFingerprint: fresh.previewFingerprint } }), 200, "finish race upgrade with full preview");
+}
+const raceMemberToken = expectStatus(await request("POST", `/api/collections/users/impersonate/${raceGuest.id}`, { token: rootToken, body: { duration: 300 } }), 200, "reauthenticate race member").token;
+const finalRaceRegistration = expectStatus(await request("POST", `/api/bvhub/events/${raceEvent.id}/registrations`, { token: raceMemberToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "resolve role registration race");
+const finalRacePayment = (await paymentsForRegistration(finalRaceRegistration.id, rootToken))[0];
+assert.equal(finalRacePayment.amountCents, 0, "race cannot leave an unpaid Guest fee after membership");
+assert.equal(finalRacePayment.status, "PAID");
+
+const parallelGuest = expectStatus(await request("POST", "/api/collections/users/records", { token: rootToken, body: { ...userBody("upgrade-parallel@example.test", "GUEST"), displayName: "Parallel Upgrade Guest" } }), 200, "seed two-administrator upgrade");
+const parallelPreview = expectStatus(await request("GET", `/api/bvhub/admin/users/${parallelGuest.id}/role-change-preview?role=MEMBER`, { token: adminLogin.token }), 200, "preview two-administrator upgrade");
+const parallelBody = { role: "MEMBER", confirmation: "ROLE_CHANGE", month: parallelPreview.month, previewFingerprint: parallelPreview.previewFingerprint };
+const parallelResults = await Promise.all([
+  request("PATCH", `/api/bvhub/admin/users/${parallelGuest.id}/role`, { token: adminLogin.token, body: { ...parallelBody, idempotencyKey: randomUUID() } }),
+  request("PATCH", `/api/bvhub/admin/users/${parallelGuest.id}/role`, { token: superLogin.token, body: { ...parallelBody, idempotencyKey: randomUUID() } }),
+]);
+assert.deepEqual(parallelResults.map((result) => result.status).sort((a, b) => a - b), [200, 409], "only one administrator can confirm a role change");
+const parallelAudit = expectStatus(await request("GET", `/api/collections/audit_events/records?filter=${encodeURIComponent(`targetUser = "${parallelGuest.id}" && eventType = "USER_ROLE_CHANGED"`)}`, { token: rootToken }), 200, "read parallel role audit");
+assert.equal(parallelAudit.totalItems, 1, "one successful parallel operation creates one audit");
+
+const retryGuest = expectStatus(await request("POST", "/api/collections/users/records", { token: rootToken, body: { ...userBody("upgrade-retry@example.test", "GUEST"), displayName: "Retry Upgrade Guest" } }), 200, "seed guest for SMTP recovery");
+const retryGuestToken = expectStatus(await request("POST", `/api/collections/users/impersonate/${retryGuest.id}`, { token: rootToken, body: { duration: 300 } }), 200, "authenticate SMTP recovery guest").token;
+const retryEvent = expectStatus(await request("POST", "/api/bvhub/admin/events", { token: adminLogin.token, body: { ...upgradeEventBody, title: "SMTP recovery event" } }), 201, "create SMTP recovery event");
+const retryRegistration = expectStatus(await request("POST", `/api/bvhub/events/${retryEvent.id}/registrations`, { token: retryGuestToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "register SMTP recovery guest");
+const smtpSettings = expectStatus(await request("GET", "/api/settings", { token: rootToken }), 200, "read captured mail settings");
+expectStatus(await request("PATCH", "/api/settings", { token: rootToken, body: { ...smtpSettings, smtp: { ...smtpSettings.smtp, enabled: false } } }), 200, "disable isolated SMTP transport");
+const retryPreview = expectStatus(await request("GET", `/api/bvhub/admin/users/${retryGuest.id}/role-change-preview?role=MEMBER`, { token: adminLogin.token }), 200, "preview SMTP failure upgrade");
+const retryUpgrade = expectStatus(await request("PATCH", `/api/bvhub/admin/users/${retryGuest.id}/role`, { token: adminLogin.token, body: { role: "MEMBER", confirmation: "ROLE_CHANGE", month: retryPreview.month, previewFingerprint: retryPreview.previewFingerprint, idempotencyKey: randomUUID() } }), 200, "role and waiver commit despite SMTP failure");
+assert.equal((await paymentsForRegistration(retryRegistration.id, rootToken))[0].amountCents, 0, "SMTP failure does not roll back waiver");
+const retryTaskFilter = `/api/collections/notification_outbox/records?filter=${encodeURIComponent(`operationId = "${retryUpgrade.operationId}"`)}`;
+let retryTask = expectStatus(await request("GET", retryTaskFilter, { token: rootToken }), 200, "read failed board task").items[0];
+assert.equal(retryTask.status, "FAILED", "SMTP error remains visible and persisted");
+assert.equal(retryTask.attempts, 1);
+expectStatus(await request("PATCH", "/api/settings", { token: rootToken, body: smtpSettings }), 200, "restore captured SMTP transport");
+expectStatus(await request("PATCH", `/api/collections/notification_outbox/records/${retryTask.id}`, { token: rootToken, body: { nextAttemptAt: new Date(Date.now() - 60_000).toISOString() } }), 200, "make persisted retry due in isolated fixture");
+const retryMailBefore = smtpMessages.length;
+for (let attempt = 0; attempt < 85; attempt += 1) {
+  retryTask = expectStatus(await request("GET", retryTaskFilter, { token: rootToken }), 200, "poll automatic board retry").items[0];
+  if (retryTask.status === "SENT") break;
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+}
+assert.equal(retryTask.status, "SENT", `cron must recover persisted failed board task: ${retryTask.lastError}`);
+assert.equal(retryTask.attempts, 2, "retry is claimed once");
+assert.match(await waitForMail(retryMailBefore), /vorstand@bv-erlangen2025.de/i, "automatic retry uses fixed board recipient");
+const mailCountBeforeExhaustedLease = smtpMessages.length;
+expectStatus(await request("PATCH", `/api/collections/notification_outbox/records/${retryTask.id}`, { token: rootToken, body: { status: "PROCESSING", attempts: 5, processingStartedAt: new Date(Date.now() - 11 * 60_000).toISOString(), leaseToken: "expired-test-lease" } }), 200, "simulate crashed final mail attempt");
+for (let attempt = 0; attempt < 85; attempt += 1) {
+  retryTask = expectStatus(await request("GET", retryTaskFilter, { token: rootToken }), 200, "poll exhausted mail lease").items[0];
+  if (retryTask.status === "FAILED") break;
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+}
+assert.equal(retryTask.status, "FAILED", "expired final lease becomes visible as terminal failure");
+assert.match(retryTask.lastError, /lease expired/i);
+assert.equal(smtpMessages.length, mailCountBeforeExhaustedLease, "exhausted task is not resent");
+
+const rollbackGuest = expectStatus(await request("POST", "/api/collections/users/records", { token: rootToken, body: { ...userBody("upgrade-rollback@example.test", "GUEST"), displayName: "Rollback Upgrade Guest" } }), 200, "seed transaction rollback guest");
+const rollbackGuestToken = expectStatus(await request("POST", `/api/collections/users/impersonate/${rollbackGuest.id}`, { token: rootToken, body: { duration: 300 } }), 200, "authenticate rollback guest").token;
+const rollbackEvent = expectStatus(await request("POST", "/api/bvhub/admin/events", { token: adminLogin.token, body: { ...upgradeEventBody, title: "Audit rollback event" } }), 201, "create transaction rollback event");
+const rollbackRegistration = expectStatus(await request("POST", `/api/bvhub/events/${rollbackEvent.id}/registrations`, { token: rollbackGuestToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "register rollback guest");
+const rollbackPaymentId = (await paymentsForRegistration(rollbackRegistration.id, rootToken))[0].id;
+const rollbackPreview = expectStatus(await request("GET", `/api/bvhub/admin/users/${rollbackGuest.id}/role-change-preview?role=MEMBER`, { token: adminLogin.token }), 200, "preview rollback guest");
+const rollbackBody = { role: "MEMBER", confirmation: "ROLE_CHANGE", month: rollbackPreview.month, previewFingerprint: rollbackPreview.previewFingerprint, idempotencyKey: randomUUID() };
+expectStatus(await request("POST", "/api/collections/audit_events/records", { token: rootToken, body: { eventType: "USER_ROLE_CHANGED", actorUser: admin.id, targetUser: rollbackGuest.id, metadata: "{}" } }), 200, "seed audit conflict");
+const auditCollection = expectStatus(await request("GET", "/api/collections/audit_events", { token: rootToken }), 200, "read audit schema for rollback injection");
+const rollbackIndex = `CREATE UNIQUE INDEX idx_upgrade_tx_rollback ON audit_events (targetUser, eventType) WHERE targetUser = '${rollbackGuest.id}' AND eventType = 'USER_ROLE_CHANGED'`;
+expectStatus(await request("PATCH", "/api/collections/audit_events", { token: rootToken, body: { indexes: [...auditCollection.indexes, rollbackIndex] } }), 200, "inject isolated audit write failure");
+const rejectedUpgrade = await request("PATCH", `/api/bvhub/admin/users/${rollbackGuest.id}/role`, { token: adminLogin.token, body: rollbackBody });
+assert.ok(rejectedUpgrade.status >= 400, "audit failure rejects role transaction");
+assert.equal(expectStatus(await request("GET", `/api/collections/users/records/${rollbackGuest.id}`, { token: rootToken }), 200, "read rolled back user").role, "GUEST", "role is rolled back");
+assert.equal((await paymentsForRegistration(rollbackRegistration.id, rootToken))[0].amountCents, 380, "payment is rolled back");
+expectStatus(await request("PATCH", "/api/collections/audit_events", { token: rootToken, body: { indexes: auditCollection.indexes } }), 200, "remove isolated audit failure constraint");
+const recoveredUpgrade = expectStatus(await request("PATCH", `/api/bvhub/admin/users/${rollbackGuest.id}/role`, { token: adminLogin.token, body: rollbackBody }), 200, "retry upgrade after audit failure");
+assert.equal(recoveredUpgrade.waivedCount, 1);
+assert.equal((await paymentsForRegistration(rollbackRegistration.id, rootToken))[0].id, rollbackPaymentId, "retry preserves original payment ID");
 
 const oldPaymentEvent = expectStatus(await request("POST", "/api/bvhub/admin/events", {
   token: adminLogin.token,
@@ -1032,6 +1235,20 @@ expectStatus(await request("DELETE", `/api/bvhub/events/${voluntaryEvent.id}/reg
 assert.match(await waitForMail(voluntaryMailBefore), /Warteliste verlassen/);
 assert.equal((await paymentsForRegistration(voluntary.id, rootToken)).length, 0, "cancelled waiting registration remains without payment");
 
+const expansionEvent = expectStatus(await request("POST", "/api/bvhub/admin/events", { token: adminLogin.token, body: { ...eventPayload, title: "Waiting expansion priority", capacity: 1, published: true, status: "OPEN_TO_ALL" } }), 201, "create event for capacity expansion");
+expectStatus(await request("POST", `/api/bvhub/events/${expansionEvent.id}/registrations`, { token: memberLoginToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "fill expansion event");
+const expansionFirst = expectStatus(await request("POST", `/api/bvhub/events/${expansionEvent.id}/registrations`, { token: guestLoginToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "first expansion waiter");
+const expansionSecond = expectStatus(await request("POST", `/api/bvhub/events/${expansionEvent.id}/registrations`, { token: currentPaymentGuestToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "second expansion waiter");
+assert.equal(expansionFirst.status, "WAITING");
+assert.equal(expansionSecond.status, "WAITING");
+expectStatus(await request("PATCH", `/api/bvhub/admin/events/${expansionEvent.id}`, { token: adminLogin.token, body: { capacity: 3 } }), 200, "expansion promotes existing waiters");
+assert.equal(expectStatus(await request("GET", `/api/bvhub/events/${expansionEvent.id}/registration`, { token: guestLoginToken }), 200, "first waiter after expansion").status, "REGISTERED");
+assert.equal(expectStatus(await request("GET", `/api/bvhub/events/${expansionEvent.id}/registration`, { token: currentPaymentGuestToken }), 200, "second waiter after expansion").status, "REGISTERED");
+assert.equal((await paymentsForRegistration(expansionFirst.id, rootToken)).length, 1);
+assert.equal((await paymentsForRegistration(expansionSecond.id, rootToken)).length, 1);
+const newcomer = expectStatus(await request("POST", `/api/bvhub/events/${expansionEvent.id}/registrations`, { token: adminLogin.token, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "new applicant cannot skip expanded waiters");
+assert.equal(newcomer.status, "WAITING");
+
 const freeEvent = expectStatus(await request("POST", "/api/bvhub/admin/events", {
   token: adminLogin.token, body: { ...eventPayload, title: "WU-05 Free Guest Event", guestFeeCents: 0, published: true, status: "OPEN_TO_ALL" },
 }), 201, "create zero-fee guest event");
@@ -1082,32 +1299,38 @@ expectStatus(await request("GET", "/api/bvhub/admin/users", { token: superLogin.
 expectStatus(await request("GET", "/api/bvhub/admin/users", { token: memberLoginToken }), 403, "member cannot list users");
 expectStatus(await request("GET", "/api/bvhub/admin/users", { token: guestLoginToken }), 403, "guest cannot list users");
 expectStatus(await request("GET", "/api/bvhub/admin/groups", { token: memberLoginToken }), 403, "member cannot list managed groups");
-const otpUnknown = await request("POST", "/api/collections/users/request-otp", { body: { email: "unknown@example.test" } });
-for (const account of [admin, superAdmin]) {
-  const result = await request("POST", "/api/collections/users/request-otp", { body: { email: account.email } });
-  assert.equal(result.status, otpUnknown.status, "privileged OTP status must match unknown account");
-  assert.deepEqual(Object.keys(result.data || {}).sort(), Object.keys(otpUnknown.data || {}).sort(), "privileged OTP response shape must not enumerate role");
-}
 const managed = expectStatus(await request("POST", "/api/collections/users/records", {
-  token: adminLogin.token, body: { ...userBody("managed@example.test", "MEMBER"), displayName: "Managed Member", verified: undefined },
-}), 200, "admin creates member");
+  token: rootToken, body: { ...userBody("managed@example.test", "MEMBER"), displayName: "Managed Member" },
+}), 200, "superuser seeds managed member");
+expectStatus(await request("POST", "/api/collections/users/records", {
+  token: adminLogin.token, body: userBody("bypass@example.test", "GUEST"),
+}), 403, "admin cannot bypass audited account creation");
 expectStatus(await request("POST", "/api/collections/users/records", {
   token: adminLogin.token, body: userBody("forbidden-admin@example.test", "ADMIN"),
-}), 400, "admin cannot grant privileged role");
+}), 403, "admin cannot grant privileged role");
 expectStatus(await request("PATCH", `/api/collections/users/records/${managed.id}`, {
   token: adminLogin.token, body: { role: "ADMIN" },
-}), 404, "admin cannot promote member");
+}), 403, "admin cannot promote member");
 expectStatus(await request("PATCH", `/api/collections/users/records/${superAdmin.id}`, {
   token: adminLogin.token, body: { active: false },
-}), 404, "admin cannot modify privileged account");
+}), 403, "admin cannot modify privileged account");
 expectStatus(await request("PATCH", `/api/collections/users/records/${managed.id}`, {
   token: adminLogin.token, body: { active: false },
-}), 200, "admin deactivates member");
+}), 403, "admin cannot bypass audited account status change");
+expectStatus(await request("DELETE", `/api/collections/users/records/${managed.id}`, {
+  token: adminLogin.token,
+}), 403, "admin cannot bypass account deletion checks");
+expectStatus(await request("PATCH", `/api/bvhub/admin/users/${managed.id}/status`, {
+  token: adminLogin.token, body: { active: false },
+}), 200, "admin deactivates member through audited route");
+expectStatus(await request("PATCH", `/api/bvhub/admin/users/${managed.id}/status`, {
+  token: adminLogin.token, body: { active: true },
+}), 200, "admin reactivates member through audited route");
 
 // Direct role mass-assignment is rejected; only the dedicated super-admin route may change roles.
 expectStatus(await request("PATCH", `/api/collections/users/records/${managed.id}`, {
   token: superLogin.token, body: { role: "ADMIN" },
-}), 404, "direct role update rejected");
+}), 403, "direct role update rejected");
 expectStatus(await request("PATCH", `/api/bvhub/admin/users/${managed.id}/role`, {
   token: adminLogin.token, body: { role: "GUEST", confirmation: "ROLE_CHANGE" },
 }), 200, "admin changes member to guest");
@@ -1139,9 +1362,7 @@ expectStatus(await request("PATCH", `/api/bvhub/admin/users/${managed.id}/role`,
 const dashboardAfterRoleChange = expectStatus(await request("GET", "/api/bvhub/dashboard/statistics", { token: memberLoginToken }), 200, "dashboard reflects role change without a snapshot refresh");
 assert.equal(dashboardAfterRoleChange.current.registeredUsers, dashboardWithManagedMember.current.registeredUsers, "role changes keep the registered-user total stable");
 assert.equal(dashboardAfterRoleChange.current.members, dashboardWithManagedMember.current.members - 1, "role changes update formal-member totals on the next request");
-expectStatus(await request("PATCH", `/api/bvhub/admin/users/${managed.id}/role`, {
-  token: adminLogin.token, body: { role: "MEMBER", confirmation: "ROLE_CHANGE" },
-}), 200, "admin restores managed member after dashboard statistics test");
+expectStatus(await upgradeMember(managed.id, adminLogin.token), 200, "admin restores managed member after dashboard statistics test");
 const dashboardAfterRoleRestore = expectStatus(await request("GET", "/api/bvhub/dashboard/statistics", { token: memberLoginToken }), 200, "dashboard reflects restored role without a snapshot refresh");
 assert.equal(dashboardAfterRoleRestore.current.registeredUsers, dashboardWithManagedMember.current.registeredUsers);
 assert.equal(dashboardAfterRoleRestore.current.members, dashboardWithManagedMember.current.members);
@@ -1157,7 +1378,7 @@ expectStatus(await request("PATCH", `/api/bvhub/admin/users/${roleSessionTarget.
 assert.notEqual((await request("POST", "/api/collections/users/auth-refresh", { token: roleSession.token })).status, 200, "role change invalidates existing target sessions");
 
 const managementGroups = expectStatus(await request("GET", "/api/bvhub/admin/groups", { token: adminLogin.token }), 200, "admin reads canonical groups");
-assert.deepEqual(managementGroups.groups.map((group) => group.name).sort(), ["Guest", "Member ER", "Member NUE"]);
+assert.deepEqual(managementGroups.groups.map((group) => group.name).sort(), ["Blacklist", "Guest", "Member ER", "Member NUE"]);
 const memberGroupIds = managementGroups.groups.filter((group) => ["Member ER", "Member NUE"].includes(group.name)).map((group) => group.id);
 const guestGroupId = managementGroups.groups.find((group) => group.name === "Guest").id;
 const groupIds = [guestGroupId, memberGroupIds[0]];
@@ -1266,7 +1487,7 @@ const roleMemberCard = expectStatus(await request("POST", "/api/bvhub/me/member-
 issuedRawMemberCardTokens.push(roleMemberCard.token);
 expectStatus(await request("PATCH", `/api/bvhub/admin/users/${member.id}/role`, { token: adminLogin.token, body: { role: "GUEST", confirmation: "ROLE_CHANGE" } }), 200, "member becomes guest for QR test");
 assert.equal(expectStatus(await request("POST", "/api/bvhub/member-card/verify", { body: { token: roleMemberCard.token } }), 200, "guest role invalidates member-card token").valid, false);
-expectStatus(await request("PATCH", `/api/bvhub/admin/users/${member.id}/role`, { token: adminLogin.token, body: { role: "MEMBER", confirmation: "ROLE_CHANGE" } }), 200, "restore member role after QR test");
+expectStatus(await upgradeMember(member.id, adminLogin.token), 200, "restore member role after QR test");
 memberLoginToken = expectStatus(await request("POST", `/api/collections/users/impersonate/${member.id}`, { token: rootToken, body: { duration: 300 } }), 200, "refresh member token after role test").token;
 const inactiveGroupMemberCard = expectStatus(await request("POST", "/api/bvhub/me/member-card-token", { token: memberLoginToken, body: {} }), 200, "member issues token for group-state test");
 issuedRawMemberCardTokens.push(inactiveGroupMemberCard.token);
@@ -1489,6 +1710,144 @@ assert.equal(replacedApplication.id, sentApplication.id, "resubmission replaces 
 assert.equal(replacedApplication.status, "SENT");
 await waitForMail(secondMailBefore);
 assert.notEqual(replacedApplication.pdf, sentApplication.pdf, "resubmission replaces the signed PDF");
+
+const blacklistId = managementGroups.groups.find((group) => group.name === "Blacklist").id;
+const blacklistUser = expectStatus(await request("POST", "/api/collections/users/records", { token: rootToken, body: { ...userBody("blacklist-target@example.test", "GUEST"), displayName: "Blacklist Target" } }), 200, "seed blacklist target");
+const blacklistToken = expectStatus(await request("POST", `/api/collections/users/impersonate/${blacklistUser.id}`, { token: rootToken, body: { duration: 300 } }), 200, "authenticate blacklist target").token;
+expectStatus(await request("PUT", `/api/bvhub/admin/users/${blacklistUser.id}/groups`, { token: adminLogin.token, body: { groups: [guestGroupId] } }), 200, "assign original guest group");
+const blacklistEventBody = { ...eventPayload, published: true, status: "OPEN_TO_ALL", capacity: 1 };
+const blacklistRegisteredEvent = expectStatus(await request("POST", "/api/bvhub/admin/events", { token: adminLogin.token, body: { ...blacklistEventBody, title: "Blacklist confirmed event", capacity: 2 } }), 201, "create retained registration event");
+const blacklistWaitingEvent = expectStatus(await request("POST", "/api/bvhub/admin/events", { token: adminLogin.token, body: { ...blacklistEventBody, title: "Blacklist waiting event" } }), 201, "create first blacklist waiting event");
+const blacklistLateEvent = expectStatus(await request("POST", "/api/bvhub/admin/events", { token: adminLogin.token, body: { ...blacklistEventBody, title: "Blacklist late waiting event", abmeldefrist: "2020-01-01T00:00:00.000Z" } }), 201, "create expired cancellation deadline event");
+for (const event of [blacklistWaitingEvent, blacklistLateEvent]) expectStatus(await request("POST", `/api/bvhub/events/${event.id}/registrations`, { token: memberLoginToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "fill blacklist test event");
+const retainedRegistration = expectStatus(await request("POST", `/api/bvhub/events/${blacklistRegisteredEvent.id}/registrations`, { token: blacklistToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "create retained registration");
+const retainedPayment = (await paymentsForRegistration(retainedRegistration.id, rootToken))[0];
+const firstWaiting = expectStatus(await request("POST", `/api/bvhub/events/${blacklistWaitingEvent.id}/registrations`, { token: blacklistToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "join first waiting list");
+const lateWaiting = expectStatus(await request("POST", `/api/bvhub/events/${blacklistLateEvent.id}/registrations`, { token: blacklistToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "join waiting list after cancellation deadline");
+assert.equal(firstWaiting.status, "WAITING");
+assert.equal(lateWaiting.status, "WAITING");
+const blacklistPath = `/api/bvhub/admin/users/${blacklistUser.id}/groups`;
+const addBlacklistBody = { groups: [guestGroupId, blacklistId], expectedGroups: [guestGroupId], idempotencyKey: randomUUID() };
+expectStatus(await request("PUT", blacklistPath, { token: adminLogin.token, body: { groups: addBlacklistBody.groups } }), 400, "Blacklist transition requires snapshot and idempotency key");
+expectStatus(await request("PUT", blacklistPath, { token: memberLoginToken, body: addBlacklistBody }), 403, "member cannot assign Blacklist");
+expectStatus(await request("POST", "/api/collections/user_groups/records", { token: adminLogin.token, body: { user: blacklistUser.id, group: blacklistId } }), 403, "generic relation cannot bypass Blacklist transaction");
+expectStatus(await request("PATCH", `/api/collections/groups/records/${blacklistId}`, { token: adminLogin.token, body: { active: false } }), 403, "generic group update cannot disable Blacklist");
+const blacklistMailBefore = smtpMessages.length;
+const blacklistResult = expectStatus(await request("PUT", blacklistPath, { token: adminLogin.token, body: addBlacklistBody }), 200, "add Blacklist and exit all waiting lists");
+assert.deepEqual(blacklistResult.groups.map((group) => group.name).sort(), ["Blacklist", "Guest"]);
+assert.equal(blacklistResult.role, "GUEST");
+assert.equal(blacklistResult.active, true);
+const blacklistMail = await waitForMail(blacklistMailBefore);
+assert.deepEqual(smtpEnvelopes.at(-1).sort(), ["blacklist-target@example.test", "vorstand@bv-erlangen2025.de"], "one SMTP envelope has board To and member BCC");
+assert.match(blacklistMail.match(/^To:.*$/mi)?.[0] || "", /vorstand@bv-erlangen2025\.de/i);
+assert.doesNotMatch(blacklistMail.match(/^To:.*$/mi)?.[0] || "", /blacklist-target@example\.test/i);
+assert.doesNotMatch(blacklistMail.match(/^Cc:.*$/mi)?.[0] || "", /blacklist-target@example\.test/i);
+assert.match(blacklistMail, /Blacklist waiting event/);
+assert.match(blacklistMail, /Blacklist late waiting event/);
+assert.match(blacklistMail, /Bereits best=C3=A4tigt/);
+for (const registration of [firstWaiting, lateWaiting]) {
+  const stored = expectStatus(await request("GET", `/api/collections/event_registrations/records/${registration.id}`, { token: rootToken }), 200, "read blacklisted waiting history");
+  assert.equal(stored.status, "CANCELLED");
+  assert.equal(stored.cancellationReason, "BLACKLIST");
+  assert.ok(stored.cancelledAt);
+  assert.equal((await paymentsForRegistration(registration.id, rootToken)).length, 0);
+}
+assert.equal(expectStatus(await request("GET", `/api/collections/event_registrations/records/${retainedRegistration.id}`, { token: rootToken }), 200, "read retained registration").status, "REGISTERED");
+assert.deepEqual((await paymentsForRegistration(retainedRegistration.id, rootToken))[0], retainedPayment, "confirmed payment is unchanged");
+assert.equal(expectStatus(await request("GET", `/api/bvhub/events/${blacklistWaitingEvent.id}`, { token: blacklistToken }), 200, "read blocked event").registrationBlockedReason, "USER_BLACKLISTED");
+for (const event of [blacklistWaitingEvent, blacklistLateEvent]) {
+  const blocked = await request("POST", `/api/bvhub/events/${event.id}/registrations`, { token: blacklistToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } });
+  assert.equal(blocked.status, 409);
+  assert.equal(blocked.data.data?.code, "USER_BLACKLISTED");
+  const adminBlocked = await request("POST", `/api/bvhub/admin/events/${event.id}/participants`, { token: adminLogin.token, body: { userId: blacklistUser.id } });
+  assert.equal(adminBlocked.status, 409);
+  assert.equal(adminBlocked.data.data?.code, "USER_BLACKLISTED");
+}
+const blacklistTasks = () => request("GET", `/api/collections/notification_outbox/records?filter=${encodeURIComponent(`kind = "BLACKLIST_ADDED" && bccRecipient = "${blacklistUser.email}"`)}`, { token: rootToken });
+assert.equal(expectStatus(await blacklistTasks(), 200, "read blacklist task").items.length, 1);
+expectStatus(await request("PUT", blacklistPath, { token: adminLogin.token, body: addBlacklistBody }), 200, "retry successful blacklist save");
+expectStatus(await request("PUT", blacklistPath, { token: adminLogin.token, body: { groups: [guestGroupId, blacklistId], expectedGroups: [guestGroupId, blacklistId], idempotencyKey: randomUUID() } }), 200, "no-op group save");
+assert.equal(expectStatus(await blacklistTasks(), 200, "read deduplicated blacklist task").items.length, 1);
+assert.equal(smtpMessages.length, blacklistMailBefore + 1, "retry and no-op do not send extra mail");
+expectStatus(await request("PUT", blacklistPath, { token: adminLogin.token, body: { groups: [guestGroupId], expectedGroups: [guestGroupId, blacklistId], idempotencyKey: randomUUID() } }), 200, "remove Blacklist");
+assert.equal(expectStatus(await request("GET", `/api/collections/event_registrations/records/${firstWaiting.id}`, { token: rootToken }), 200, "read old waiting history").status, "CANCELLED");
+expectStatus(await request("POST", `/api/bvhub/events/${blacklistWaitingEvent.id}/registrations`, { token: blacklistToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "unblocked user joins waiting list afresh");
+const readdMailBefore = smtpMessages.length;
+expectStatus(await request("PUT", blacklistPath, { token: superLogin.token, body: { groups: [guestGroupId, blacklistId], expectedGroups: [guestGroupId], idempotencyKey: randomUUID() } }), 200, "superadmin re-adds Blacklist");
+assert.match(await waitForMail(readdMailBefore), /Blacklist waiting event/);
+assert.equal(expectStatus(await blacklistTasks(), 200, "read second blacklist task").items.length, 2, "new transition creates a second task");
+
+const rollbackBlacklistUser = expectStatus(await request("POST", "/api/collections/users/records", { token: rootToken, body: { ...userBody("blacklist-rollback@example.test", "GUEST"), displayName: "Blacklist Rollback" } }), 200, "seed blacklist rollback target");
+expectStatus(await request("PUT", `/api/bvhub/admin/users/${rollbackBlacklistUser.id}/groups`, { token: adminLogin.token, body: { groups: [guestGroupId] } }), 200, "seed audit row for blacklist rollback");
+const rollbackBlacklistToken = expectStatus(await request("POST", `/api/collections/users/impersonate/${rollbackBlacklistUser.id}`, { token: rootToken, body: { duration: 300 } }), 200, "authenticate blacklist rollback target").token;
+const rollbackWaiting = expectStatus(await request("POST", `/api/bvhub/events/${blacklistWaitingEvent.id}/registrations`, { token: rollbackBlacklistToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "seed rollback waiting registration");
+assert.equal(rollbackWaiting.status, "WAITING");
+const auditSchema = expectStatus(await request("GET", "/api/collections/audit_events", { token: rootToken }), 200, "read audit schema before blacklist rollback");
+const blacklistRollbackIndex = `CREATE UNIQUE INDEX idx_blacklist_tx_rollback ON audit_events (targetUser, eventType) WHERE targetUser = '${rollbackBlacklistUser.id}' AND eventType = 'USER_GROUPS_CHANGED'`;
+expectStatus(await request("PATCH", "/api/collections/audit_events", { token: rootToken, body: { indexes: [...auditSchema.indexes, blacklistRollbackIndex] } }), 200, "inject blacklist audit failure");
+const failedBlacklistMailBefore = smtpMessages.length;
+const failedBlacklist = await request("PUT", `/api/bvhub/admin/users/${rollbackBlacklistUser.id}/groups`, { token: adminLogin.token, body: { groups: [guestGroupId, blacklistId], expectedGroups: [guestGroupId], idempotencyKey: randomUUID() } });
+assert.ok(failedBlacklist.status >= 400, "audit failure rejects blacklist transaction");
+assert.deepEqual(expectStatus(await request("GET", `/api/bvhub/admin/users/${rollbackBlacklistUser.id}`, { token: adminLogin.token }), 200, "read rollback target").groups.map((group) => group.name), ["Guest"]);
+assert.equal(expectStatus(await request("GET", `/api/collections/event_registrations/records/${rollbackWaiting.id}`, { token: rootToken }), 200, "read rolled back waiting").status, "WAITING");
+assert.equal(smtpMessages.length, failedBlacklistMailBefore, "failed transaction sends no blacklist email");
+expectStatus(await request("PATCH", "/api/collections/audit_events", { token: rootToken, body: { indexes: auditSchema.indexes } }), 200, "remove blacklist audit failure constraint");
+
+const noWaitingUser = expectStatus(await request("POST", "/api/collections/users/records", { token: rootToken, body: { ...userBody("blacklist-no-waiting@example.test", "GUEST"), displayName: "Blacklist Zero Waiting" } }), 200, "seed zero-waiting target");
+const isolatedSmtp = expectStatus(await request("GET", "/api/settings", { token: rootToken }), 200, "read isolated SMTP before blacklist failure");
+expectStatus(await request("PATCH", "/api/settings", { token: rootToken, body: { ...isolatedSmtp, smtp: { ...isolatedSmtp.smtp, enabled: false } } }), 200, "disable isolated SMTP for blacklist retry");
+expectStatus(await request("PUT", `/api/bvhub/admin/users/${noWaitingUser.id}/groups`, { token: adminLogin.token, body: { groups: [blacklistId], expectedGroups: [], idempotencyKey: randomUUID() } }), 200, "blacklist commit survives SMTP failure without waiting registrations");
+const noWaitingTask = expectStatus(await request("GET", `/api/collections/notification_outbox/records?filter=${encodeURIComponent(`kind = "BLACKLIST_ADDED" && bccRecipient = "${noWaitingUser.email}"`)}`, { token: rootToken }), 200, "read zero-waiting failed task").items[0];
+assert.equal(noWaitingTask.status, "FAILED");
+assert.equal((typeof noWaitingTask.payload === "string" ? JSON.parse(noWaitingTask.payload) : noWaitingTask.payload).items.length, 0);
+expectStatus(await request("PATCH", "/api/settings", { token: rootToken, body: isolatedSmtp }), 200, "restore isolated SMTP after blacklist failure");
+expectStatus(await request("PATCH", `/api/collections/notification_outbox/records/${noWaitingTask.id}`, { token: rootToken, body: { nextAttemptAt: new Date(Date.now() - 1000).toISOString() } }), 200, "make blacklist retry due now");
+const retryBlacklistMailBefore = smtpMessages.length;
+let recoveredBlacklistTask = noWaitingTask;
+for (let i = 0; i < 75 && recoveredBlacklistTask.status !== "SENT"; i += 1) {
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  recoveredBlacklistTask = expectStatus(await request("GET", `/api/collections/notification_outbox/records/${noWaitingTask.id}`, { token: rootToken }), 200, "poll blacklist retry");
+}
+assert.equal(recoveredBlacklistTask.status, "SENT", "blacklist worker retries only its persisted task");
+assert.match(await waitForMail(retryBlacklistMailBefore), /Es bestanden keine Wartelistenpl/);
+assert.deepEqual(smtpEnvelopes.at(-1).sort(), ["blacklist-no-waiting@example.test", "vorstand@bv-erlangen2025.de"]);
+
+const raceBlacklistUser = expectStatus(await request("POST", "/api/collections/users/records", { token: rootToken, body: { ...userBody("blacklist-race@example.test", "GUEST"), displayName: "Blacklist Race" } }), 200, "seed blacklist race target");
+const raceBlacklistToken = expectStatus(await request("POST", `/api/collections/users/impersonate/${raceBlacklistUser.id}`, { token: rootToken, body: { duration: 300 } }), 200, "authenticate blacklist race target").token;
+const blacklistRaceEvent = expectStatus(await request("POST", "/api/bvhub/admin/events", { token: adminLogin.token, body: { ...blacklistEventBody, title: "Blacklist race event", capacity: 2 } }), 201, "create blacklist race event");
+const [raceAdd, raceRegistration] = await Promise.all([
+  request("PUT", `/api/bvhub/admin/users/${raceBlacklistUser.id}/groups`, { token: adminLogin.token, body: { groups: [blacklistId], expectedGroups: [], idempotencyKey: randomUUID() } }),
+  request("POST", `/api/bvhub/events/${blacklistRaceEvent.id}/registrations`, { token: raceBlacklistToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }),
+]);
+assert.equal(raceAdd.status, 200, "blacklist transition wins or follows the registration transaction");
+assert.ok([201, 409].includes(raceRegistration.status), "concurrent registration has a deterministic business outcome");
+const raceRows = expectStatus(await request("GET", `/api/collections/event_registrations/records?filter=${encodeURIComponent(`event = "${blacklistRaceEvent.id}" && user = "${raceBlacklistUser.id}"`)}`, { token: rootToken }), 200, "read blacklist race result").items;
+assert.equal(raceRows.some((row) => row.status === "WAITING"), false);
+assert.equal(raceRows.some((row) => row.status === "REGISTERED"), raceRegistration.status === 201);
+
+const staleWaitEvent = expectStatus(await request("POST", "/api/bvhub/admin/events", { token: adminLogin.token, body: { ...blacklistEventBody, title: "Blacklist promotion guard event" } }), 201, "create promotion guard event");
+expectStatus(await request("POST", `/api/bvhub/events/${staleWaitEvent.id}/registrations`, { token: memberLoginToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "fill promotion guard event");
+const staleBlacklistedWaiting = expectStatus(await request("POST", "/api/collections/event_registrations/records", { token: rootToken, body: { event: staleWaitEvent.id, user: blacklistUser.id, status: "WAITING", waitingAt: new Date(Date.now() - 60_000).toISOString(), checkoutRegion: "ER", termsVersion: "TEST-STALE-WAITING", termsAcceptedAt: new Date().toISOString() } }), 200, "simulate stale waiting record inserted by technical superuser");
+const eligibleWaiting = expectStatus(await request("POST", `/api/bvhub/events/${staleWaitEvent.id}/registrations`, { token: rollbackBlacklistToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" } }), 201, "queue eligible user behind stale Blacklist record");
+assert.equal(eligibleWaiting.status, "WAITING");
+expectStatus(await request("DELETE", `/api/bvhub/events/${staleWaitEvent.id}/registrations/me`, { token: memberLoginToken }), 200, "cancel filled place and promote next eligible user");
+const skippedWaiting = expectStatus(await request("GET", `/api/collections/event_registrations/records/${staleBlacklistedWaiting.id}`, { token: rootToken }), 200, "read skipped blacklist waiter");
+assert.equal(skippedWaiting.status, "CANCELLED");
+assert.equal(skippedWaiting.cancellationReason, "BLACKLIST");
+assert.equal((await paymentsForRegistration(staleBlacklistedWaiting.id, rootToken)).length, 0);
+assert.equal(expectStatus(await request("GET", `/api/collections/event_registrations/records/${eligibleWaiting.id}`, { token: rootToken }), 200, "read promoted eligible waiter").status, "REGISTERED");
+
+const dualBlacklistUser = expectStatus(await request("POST", "/api/collections/users/records", { token: rootToken, body: { ...userBody("blacklist-dual@example.test", "GUEST"), displayName: "Blacklist Dual Admin" } }), 200, "seed dual administrator target");
+const dualPath = `/api/bvhub/admin/users/${dualBlacklistUser.id}/groups`;
+const dualBodies = [randomUUID(), randomUUID()].map((idempotencyKey) => ({ groups: [blacklistId], expectedGroups: [], idempotencyKey }));
+const dualResults = await Promise.all([
+  request("PUT", dualPath, { token: adminLogin.token, body: dualBodies[0] }),
+  request("PUT", dualPath, { token: superLogin.token, body: dualBodies[1] }),
+]);
+assert.deepEqual(dualResults.map((result) => result.status).sort(), [200, 409], "two administrators cannot apply the same stale Blacklist transition twice");
+assert.equal(dualResults.find((result) => result.status === 409).data.data?.code, "GROUPS_STALE");
+const dualTasks = expectStatus(await request("GET", `/api/collections/notification_outbox/records?filter=${encodeURIComponent(`kind = "BLACKLIST_ADDED" && bccRecipient = "${dualBlacklistUser.email}"`)}`, { token: rootToken }), 200, "read dual-admin tasks");
+assert.equal(dualTasks.items.length, 1, "dual-admin race creates one notification task");
 
 expectStatus(await request("PATCH", `/api/collections/users/records/${admin.id}`, {
   token: rootToken, body: { active: false },

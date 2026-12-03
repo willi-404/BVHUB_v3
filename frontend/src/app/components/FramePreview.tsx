@@ -1,6 +1,6 @@
 import { useState } from "react";
 import LoginView from "./LoginView";
-import { AppShell } from "../../pages/LegacyShell";
+import { AppShell } from "../layout/AppShell";
 import { useI18n, type MessageKey } from "../../i18n";
 
 const FRAMES: Array<{ id: string; key: MessageKey }> = [

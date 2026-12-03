@@ -20,7 +20,7 @@ export default function PaymentDetailPage() {
   const [copied, setCopied] = useState<"iban" | "purpose" | null>(null)
   const [qrDownloadError, setQrDownloadError] = useState(false)
   const epc = useMemo(() => {
-    if (!payment.data || payment.data.status === "PAID" || !payment.data.paymentRequired || !payment.data.paymentSettings.configured) return null
+    if (!payment.data || !payment.data.active || payment.data.status === "PAID" || !payment.data.paymentRequired || !payment.data.paymentSettings.configured) return null
     try { return { payload: createEpcPayload(payment.data) } } catch { return null }
   }, [payment.data])
 
@@ -40,7 +40,7 @@ export default function PaymentDetailPage() {
   if (payment.isPending) return <main className="min-h-full px-4 py-6"><p>{t("common.loading")}</p></main>
   if (payment.isError || !payment.data) return <main className="min-h-full px-4 py-6"><p role="alert" className="text-destructive">{t("payments.notFound")}</p><Link className="mt-4 inline-block text-sm text-primary underline" to="/payments">{t("common.back")}</Link></main>
   const data = payment.data
-  const required = data.paymentRequired
+  const required = data.active && data.paymentRequired
   const paid = data.status === "PAID"
 
   return (

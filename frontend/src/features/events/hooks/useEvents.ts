@@ -9,6 +9,8 @@ export function useEvents(showAll = false) {
     queryKey: eventKeys.publicList(showAll),
     queryFn: () => api.getEvents(showAll),
     refetchOnMount: "always",
+    refetchInterval: 15_000,
+    refetchIntervalInBackground: true,
   })
 }
 export function useEvent(id: string | undefined) {
@@ -16,6 +18,8 @@ export function useEvent(id: string | undefined) {
     queryKey: eventKeys.detail(id ?? ""),
     queryFn: () => api.getEvent(id as string),
     enabled: Boolean(id),
+    refetchInterval: 15_000,
+    refetchIntervalInBackground: true,
   })
 }
 export function useAdminEvents(enabled = true) {
@@ -77,6 +81,8 @@ export function useParticipants(id: string | undefined, enabled = true) {
     queryKey: eventKeys.participants(id ?? ""),
     queryFn: () => api.getParticipants(id as string),
     enabled: Boolean(id) && enabled,
+    refetchInterval: 15_000,
+    refetchIntervalInBackground: true,
   })
 }
 export function useAddParticipant() {

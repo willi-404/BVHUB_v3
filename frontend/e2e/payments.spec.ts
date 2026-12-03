@@ -1,5 +1,6 @@
 import { expect, test, type Browser, type BrowserContext, type Page } from "@playwright/test"
 import { spawn, spawnSync, type ChildProcess } from "node:child_process"
+import net from "node:net"
 import { mkdtempSync, openSync, closeSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
@@ -21,6 +22,7 @@ type Seed = {
   users: { guest: SeedUser; waitingGuest: SeedUser; member: SeedUser; admin: SeedUser }
   tokens: Record<"guest" | "waitingGuest" | "member" | "admin", string>
   events: { guest: { id: string; title: string }; waiting: { id: string; title: string }; historical: { id: string; title: string } }
+  venueId: string
   waitingRegistrationId: string
   waitingFillerRegistrationId: string
   guestPaymentId?: string
@@ -32,6 +34,9 @@ let dataDir = ""
 let server: ChildProcess | undefined
 let logFd: number | undefined
 let seed: Seed
+let smtpSink: net.Server | undefined
+let previousMailSettings: Record<string, unknown> | undefined
+const capturedMailRecipients: string[][] = []
 
 async function api<T>(method: string, path: string, token?: string, body?: unknown): Promise<T> {
   const response = await fetch(`${apiBase}${path}`, {
@@ -66,14 +71,15 @@ function userBody(email: string, role: SeedUser["role"], displayName: string) {
   return { email, password: superuserPassword, passwordConfirm: superuserPassword, displayName, firstName: displayName.split(" ")[0], lastName: displayName.split(" ").slice(1).join(" "), role, active: true, verified: true }
 }
 
-async function createEvent(token: string, venueId: string, title: string, capacity: number) {
+async function createEvent(token: string, venueId: string, title: string, capacity: number, when?: Date) {
+  const start = when ?? new Date("2099-11-14T18:00:00.000Z")
   return api<{ id: string; title: string }>("POST", "/api/bvhub/admin/events", token, {
     title,
     description: "Isolated payment E2E fixture",
     venue: venueId,
-    start: "2099-11-14T18:00:00.000Z",
-    end: "2099-11-14T20:00:00.000Z",
-    abmeldefrist: "2099-11-13T18:00:00.000Z",
+    start: start.toISOString(),
+    end: new Date(start.getTime() + 2 * 60 * 60 * 1000).toISOString(),
+    abmeldefrist: new Date(start.getTime() - 60 * 1000).toISOString(),
     capacity,
     guestFeeCents: 380,
     published: true,
@@ -140,7 +146,7 @@ async function seedPocketBase(): Promise<Seed> {
   const waitingFiller = await api<{ id: string }>("POST", `/api/bvhub/events/${events.waiting.id}/registrations`, tokens.member, { checkoutRegion: "ER", termsVersion: "ER-v1" })
   const waitingRegistration = await api<{ id: string; status: string }>("POST", `/api/bvhub/events/${events.waiting.id}/registrations`, tokens.waitingGuest, { checkoutRegion: "ER", termsVersion: "ER-v1" })
   expect(waitingRegistration.status).toBe("WAITING")
-  return { rootToken, users, tokens, events, waitingRegistrationId: waitingRegistration.id, waitingFillerRegistrationId: waitingFiller.id }
+  return { rootToken, users, tokens, events, venueId: venue.id, waitingRegistrationId: waitingRegistration.id, waitingFillerRegistrationId: waitingFiller.id }
 }
 
 async function sessionPage(browser: Browser, user: SeedUser, token: string, viewport?: { width: number; height: number }) {
@@ -174,6 +180,8 @@ test.describe.serial("payments with isolated PocketBase", () => {
   })
 
   test.afterAll(async () => {
+    if (previousMailSettings && seed) await api("PATCH", "/api/settings", seed.rootToken, previousMailSettings)
+    if (smtpSink) await new Promise<void>((resolvePromise) => smtpSink?.close(() => resolvePromise()))
     if (server && server.exitCode === null) {
       server.kill("SIGTERM")
       await new Promise<void>((resolvePromise) => server?.once("exit", () => resolvePromise()))
@@ -283,6 +291,20 @@ test.describe.serial("payments with isolated PocketBase", () => {
     await waitingSession.context.close()
   })
 
+  test("another user's registration and waitlist appear without a page reload", async ({ browser }) => {
+    const event = await createEvent(seed.tokens.admin, seed.venueId, "Live capacity and waitlist", 1)
+    const watcher = await sessionPage(browser, seed.users.waitingGuest, seed.tokens.waitingGuest)
+    await watcher.page.goto(`/events/${event.id}`)
+    await expect(watcher.page.getByText("0/1 participants", { exact: true })).toBeVisible()
+
+    await api("POST", `/api/bvhub/events/${event.id}/registrations`, seed.tokens.member, { checkoutRegion: "ER", termsVersion: "ER-v1" })
+    const waiting = await api<{ status: string }>("POST", `/api/bvhub/events/${event.id}/registrations`, seed.tokens.guest, { checkoutRegion: "ER", termsVersion: "ER-v1" })
+    expect(waiting.status).toBe("WAITING")
+    await expect(watcher.page.getByText("1/1 participants", { exact: true })).toBeVisible({ timeout: 25_000 })
+    await expect(watcher.page.getByText(seed.users.guest.displayName, { exact: true })).toBeVisible({ timeout: 25_000 })
+    await watcher.context.close()
+  })
+
   test("user and admin payment views remain usable at mobile width", async ({ browser }) => {
     const userSession = await sessionPage(browser, seed.users.waitingGuest, seed.tokens.waitingGuest, { width: 320, height: 844 })
     await userSession.page.goto("/dashboard")
@@ -344,5 +366,136 @@ test.describe.serial("payments with isolated PocketBase", () => {
     await mobileSession.page.mouse.wheel(0, 1000)
     await expect.poll(() => mobileMain.evaluate((element) => element.scrollTop)).toBeGreaterThan(0)
     await mobileSession.context.close()
+  })
+
+  test("cancelled payment link stops showing transfer actions while open", async ({ browser }) => {
+    test.setTimeout(60_000)
+    const event = await createEvent(seed.tokens.admin, seed.venueId, "Cancelled live payment", 4)
+    const registration = await api<{ id: string }>("POST", `/api/bvhub/events/${event.id}/registrations`, seed.tokens.guest, { checkoutRegion: "ER", termsVersion: "ER-v1" })
+    const payment = await paymentByRegistration(registration.id)
+    const userSession = await sessionPage(browser, seed.users.guest, seed.tokens.guest)
+    await userSession.page.goto(`/payments/${payment.id}`)
+    await expect(userSession.page.getByTestId("epc-payment-qr")).toBeVisible()
+    await api("DELETE", `/api/bvhub/admin/events/${event.id}/participants/${seed.users.guest.id}`, seed.tokens.admin)
+    await expect(userSession.page.getByTestId("epc-payment-qr")).toHaveCount(0, { timeout: 25_000 })
+    await expect(userSession.page.getByTestId("download-payment-qr")).toHaveCount(0)
+    await userSession.context.close()
+  })
+
+  test("admin confirms a guest upgrade and the old payment link shows a member waiver", async ({ browser }) => {
+    test.setTimeout(90_000)
+    const guest = await api<SeedUser>("POST", "/api/collections/users/records", seed.rootToken, userBody("upgrade-browser@example.test", "GUEST", "Upgrade Browser"))
+    const guestToken = (await api<{ token: string }>("POST", `/api/collections/users/impersonate/${guest.id}`, seed.rootToken, { duration: 3600 })).token
+    const event = await createEvent(seed.tokens.admin, seed.venueId, "Upgrade browser training", 10, new Date(Date.now() + 10 * 60 * 1000))
+    const registration = await api<{ id: string }>("POST", `/api/bvhub/events/${event.id}/registrations`, guestToken, { checkoutRegion: "ER", termsVersion: "ER-v1" })
+    const original = await paymentByRegistration(registration.id)
+    const guestSession = await sessionPage(browser, guest, guestToken)
+    await guestSession.page.goto(`/payments/${original.id}`)
+    await expect(guestSession.page.getByTestId("epc-payment-qr")).toBeVisible()
+    await guestSession.context.close()
+
+    const adminSession = await sessionPage(browser, seed.users.admin, seed.tokens.admin, { width: 375, height: 844 })
+    await adminSession.page.goto("/admin/members")
+    await adminSession.page.locator("button:visible").filter({ hasText: "Upgrade Browser" }).first().click()
+    await adminSession.page.locator("#member-role").selectOption("MEMBER")
+    await adminSession.page.getByRole("button", { name: "Save role" }).click()
+    const confirmation = adminSession.page.getByRole("alertdialog", { name: "Confirm member upgrade" })
+    await expect(confirmation).toContainText("Upgrade browser training")
+    await expect(confirmation).toContainText("€3.80")
+    await confirmation.getByRole("button", { name: "Cancel" }).click()
+    expect((await paymentByRegistration(registration.id)).status).toBe("UNPAID")
+    await adminSession.page.getByRole("button", { name: "Save role" }).click()
+    const finalConfirmation = adminSession.page.getByRole("alertdialog", { name: "Confirm member upgrade" })
+    await finalConfirmation.getByRole("button", { name: "Confirm upgrade" }).click()
+    await expect(adminSession.page.getByText("Role saved.")).toBeVisible()
+    const adjusted = await api<{ id: string; amountCents: number; paymentRequired: boolean; status: string; settlementReason: string }>("GET", `/api/collections/payments/records/${original.id}`, seed.rootToken)
+    expect(adjusted).toMatchObject({ id: original.id, amountCents: 0, paymentRequired: false, status: "PAID", settlementReason: "MEMBER_WAIVER" })
+    const member = await api<SeedUser>("GET", `/api/collections/users/records/${guest.id}`, seed.rootToken)
+    const renewedToken = (await api<{ token: string }>("POST", `/api/collections/users/impersonate/${guest.id}`, seed.rootToken, { duration: 3600 })).token
+    const memberSession = await sessionPage(browser, member, renewedToken)
+    await memberSession.page.goto(`/payments/${original.id}`)
+    await expect(memberSession.page.getByText("€0.00", { exact: true })).toBeVisible()
+    await expect(memberSession.page.getByTestId("epc-payment-qr")).toHaveCount(0)
+    await expect(memberSession.page.getByTestId("download-payment-qr")).toHaveCount(0)
+    await memberSession.context.close()
+    await adminSession.context.close()
+  })
+
+  test("admin Blacklist save exits a real waiting list and blocks new registration", async ({ browser }) => {
+    const target = await api<SeedUser>("POST", "/api/collections/users/records", seed.rootToken, userBody("blacklist-browser@example.test", "GUEST", "Blacklist Browser"))
+    const targetToken = (await api<{ token: string }>("POST", `/api/collections/users/impersonate/${target.id}`, seed.rootToken, { duration: 3600 })).token
+    const waitingEvent = await createEvent(seed.tokens.admin, seed.venueId, "Blacklist browser waitlist", 1)
+    const availableEvent = await createEvent(seed.tokens.admin, seed.venueId, "Blacklist browser registration", 2)
+    await api("POST", `/api/bvhub/events/${waitingEvent.id}/registrations`, seed.tokens.member, { checkoutRegion: "ER", termsVersion: "ER-v1" })
+    const waiting = await api<{ id: string; status: string }>("POST", `/api/bvhub/events/${waitingEvent.id}/registrations`, targetToken, { checkoutRegion: "ER", termsVersion: "ER-v1" })
+    expect(waiting.status).toBe("WAITING")
+
+    smtpSink = net.createServer((socket) => {
+      socket.setEncoding("utf8")
+      let buffer = ""
+      let inData = false
+      let recipients: string[] = []
+      socket.write("220 bvhub-e2e.test ESMTP\r\n")
+      socket.on("data", (chunk) => {
+        buffer += chunk
+        const lines = buffer.split(/\r?\n/)
+        buffer = lines.pop() ?? ""
+        for (const line of lines) {
+          if (inData) {
+            if (line === ".") {
+              capturedMailRecipients.push(recipients)
+              recipients = []
+              inData = false
+              socket.write("250 2.0.0 Accepted\r\n")
+            }
+            continue
+          }
+          const command = line.toUpperCase()
+          if (command.startsWith("RCPT TO:")) recipients.push(line.slice(8).replace(/[<>]/g, "").trim().toLowerCase())
+          if (command.startsWith("DATA")) { inData = true; socket.write("354 End data with <CRLF>.<CRLF>\r\n") }
+          else if (command.startsWith("EHLO") || command.startsWith("HELO")) socket.write("250-bvhub-e2e.test\r\n250 OK\r\n")
+          else if (command.startsWith("QUIT")) socket.write("221 2.0.0 Bye\r\n")
+          else socket.write("250 2.0.0 OK\r\n")
+        }
+      })
+    })
+    await new Promise<void>((resolvePromise) => smtpSink?.listen(0, "127.0.0.1", resolvePromise))
+    previousMailSettings = await api<Record<string, unknown>>("GET", "/api/settings", seed.rootToken)
+    await api("PATCH", "/api/settings", seed.rootToken, {
+      ...previousMailSettings,
+      smtp: { ...(previousMailSettings.smtp as object), enabled: true, host: "127.0.0.1", port: (smtpSink.address() as net.AddressInfo).port, username: "", password: "", authMethod: "", tls: false, localName: "bvhub-e2e.test" },
+      meta: { ...(previousMailSettings.meta as object), senderName: "bvHub Test", senderAddress: "test@example.test" },
+    })
+
+    const adminSession = await sessionPage(browser, seed.users.admin, seed.tokens.admin, { width: 375, height: 844 })
+    await adminSession.page.goto("/admin/members")
+    await adminSession.page.locator("button:visible").filter({ hasText: "Blacklist Browser" }).first().click()
+    await adminSession.page.getByRole("checkbox", { name: "Blacklist" }).check()
+    const saveRequest = adminSession.page.waitForRequest((request) => request.method() === "PUT" && request.url().endsWith(`/api/bvhub/admin/users/${target.id}/groups`))
+    await adminSession.page.getByRole("button", { name: "Save groups" }).click()
+    const saveBody = (await saveRequest).postDataJSON()
+    expect(saveBody.groups).toEqual([expect.any(String)])
+    expect(saveBody.expectedGroups).toEqual([])
+    expect(saveBody.idempotencyKey).toMatch(/^[a-zA-Z0-9_-]{16,80}$/)
+    await expect(adminSession.page.getByText("Groups saved.")).toBeVisible()
+    await expect.poll(() => capturedMailRecipients.length).toBe(1)
+    expect(capturedMailRecipients[0].sort()).toEqual(["blacklist-browser@example.test", "vorstand@bv-erlangen2025.de"])
+    const stored = await api<{ status: string; cancellationReason: string }>("GET", `/api/collections/event_registrations/records/${waiting.id}`, seed.rootToken)
+    expect(stored).toMatchObject({ status: "CANCELLED", cancellationReason: "BLACKLIST" })
+
+    const targetSession = await sessionPage(browser, target, targetToken)
+    await targetSession.page.goto(`/events/${availableEvent.id}`)
+    await expect(targetSession.page.getByText("New event registrations are blocked for this account.")).toBeVisible()
+    await expect(targetSession.page.getByRole("link", { name: "Register", exact: true })).toHaveCount(0)
+    await expect(api("POST", `/api/bvhub/events/${availableEvent.id}/registrations`, targetToken, { checkoutRegion: "ER", termsVersion: "ER-v1" })).rejects.toThrow(/USER_BLACKLISTED/)
+
+    await adminSession.page.getByRole("checkbox", { name: "Blacklist" }).uncheck()
+    await adminSession.page.getByRole("button", { name: "Save groups" }).click()
+    await expect(adminSession.page.getByText("Groups saved.")).toBeVisible()
+    const restored = await api<{ id: string; status: string }>("POST", `/api/bvhub/events/${availableEvent.id}/registrations`, targetToken, { checkoutRegion: "ER", termsVersion: "ER-v1" })
+    expect(restored.status).toBe("REGISTERED")
+    expect((await api<{ status: string }>("GET", `/api/collections/event_registrations/records/${waiting.id}`, seed.rootToken)).status).toBe("CANCELLED")
+    await targetSession.context.close()
+    await adminSession.context.close()
   })
 })
