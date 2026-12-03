@@ -404,6 +404,7 @@
   "groups.memberNUE": "NUE 会员",
   "groups.guest": "访客",
   "groups.admin": "管理员",
+  "groups.blacklist": "黑名单",
   "memberCard.memberName": "会员姓名",
   "memberCard.memberId": "会员编号",
   "memberCard.activeSince": "加入时间",

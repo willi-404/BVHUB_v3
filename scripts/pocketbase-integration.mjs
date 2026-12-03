@@ -1728,6 +1728,7 @@ assert.equal(firstWaiting.status, "WAITING");
 assert.equal(lateWaiting.status, "WAITING");
 const blacklistPath = `/api/bvhub/admin/users/${blacklistUser.id}/groups`;
 const addBlacklistBody = { groups: [guestGroupId, blacklistId], expectedGroups: [guestGroupId], idempotencyKey: randomUUID() };
+expectStatus(await request("PUT", blacklistPath, { token: adminLogin.token, body: { groups: addBlacklistBody.groups } }), 400, "Blacklist transition requires snapshot and idempotency key");
 expectStatus(await request("PUT", blacklistPath, { token: memberLoginToken, body: addBlacklistBody }), 403, "member cannot assign Blacklist");
 expectStatus(await request("POST", "/api/collections/user_groups/records", { token: adminLogin.token, body: { user: blacklistUser.id, group: blacklistId } }), 403, "generic relation cannot bypass Blacklist transaction");
 expectStatus(await request("PATCH", `/api/collections/groups/records/${blacklistId}`, { token: adminLogin.token, body: { active: false } }), 403, "generic group update cannot disable Blacklist");

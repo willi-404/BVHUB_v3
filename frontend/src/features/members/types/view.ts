@@ -1,4 +1,4 @@
-export type Group = "MemberER" | "MemberNUE" | "guest" | "Admin";
+export type Group = "MemberER" | "MemberNUE" | "guest" | "Admin" | "Blacklist";
 
 export interface Member {
   id: string;
@@ -28,6 +28,7 @@ export const groupConfig: Record<Group, { label: string; color: string; bg: stri
   MemberNUE: { label: "MemberNUE", color: "#1d4ed8", bg: "#dbeafe" },
   guest:     { label: "Guest",     color: "#b45309", bg: "#fef3c7" },
   Admin:     { label: "Admin",     color: "#7c3aed", bg: "#ede9fe" },
+  Blacklist: { label: "Blacklist", color: "#be123c", bg: "#ffe4e6" },
 };
 
 export function initials(m: Member) {

@@ -55,7 +55,7 @@ const ic = {
   user: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z",
 }
 
-const ALL_GROUPS: Group[] = ["MemberER", "MemberNUE", "guest", "Admin"]
+const ALL_GROUPS: Group[] = ["MemberER", "MemberNUE", "guest", "Admin", "Blacklist"]
 const roleConfig = {
   GUEST: { key: "roles.guest", color: "#b45309", bg: "#fef3c7" },
   MEMBER: { key: "roles.member", color: "#15803d", bg: "#dcfce7" },
@@ -69,6 +69,7 @@ function matchesGroups(member: Member, groups: Group[]) {
     groups.some((group) => {
       if (group === "Admin") return member.role === "ADMIN"
       const names = member.groups?.map((item) => item.name) ?? []
+      if (group === "Blacklist") return names.includes("Blacklist")
       return group === "MemberER"
         ? names.includes("Member ER")
         : group === "MemberNUE"
@@ -150,6 +151,8 @@ function FilterSheet({
                       ? t("groups.memberNUE")
                       : g === "guest"
                         ? t("groups.guest")
+                        : g === "Blacklist"
+                          ? t("groups.blacklist")
                         : t("groups.admin")}
                 </span>
                 {on && (
@@ -248,6 +251,7 @@ export default function AdminMembersView({ onBack }: { onBack: () => void }) {
         "Member ER": "groups.memberER",
         "Member NUE": "groups.memberNUE",
         Guest: "groups.guest",
+        Blacklist: "groups.blacklist",
       }
       const roleLabel = (role: string) =>
         t(
@@ -450,6 +454,8 @@ export default function AdminMembersView({ onBack }: { onBack: () => void }) {
                         ? t("groups.memberNUE")
                         : g === "guest"
                           ? t("groups.guest")
+                          : g === "Blacklist"
+                            ? t("groups.blacklist")
                           : t("groups.admin")}
                     <Icon d={ic.x} size={9} />
                   </button>

@@ -404,6 +404,7 @@
   "groups.memberNUE": "Mitglied NUE",
   "groups.guest": "Gast",
   "groups.admin": "Admin",
+  "groups.blacklist": "Blacklist",
   "memberCard.memberName": "Mitgliedsname",
   "memberCard.memberId": "Mitgliedsnummer",
   "memberCard.activeSince": "Aktiv seit",

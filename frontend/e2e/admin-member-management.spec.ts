@@ -54,6 +54,17 @@ const member = {
     },
   ],
 }
+const blacklisted = {
+  ...member,
+  id: "member-00000002",
+  displayName: "Restricted Member",
+  firstName: "Restricted",
+  email: "restricted@example.test",
+  groups: [
+    { id: "group-er-001", membershipId: "membership-er-001", name: "Member ER", active: true },
+    { id: "group-blacklist-001", membershipId: "membership-blacklist-001", name: "Blacklist", active: true },
+  ],
+}
 
 function details(user: typeof guest | typeof member) {
   return {
@@ -74,6 +85,7 @@ function details(user: typeof guest | typeof member) {
 async function mockAdmin(page: Page, locale = "en") {
   const createdBodies: Record<string, unknown>[] = []
   const forceDeleted: string[] = []
+  const detailIds: string[] = []
   await page.addInitScript(
     ({ record, sessionToken, locale }) => {
       window.sessionStorage.setItem(
@@ -119,10 +131,10 @@ async function mockAdmin(page: Page, locale = "en") {
     if (url.pathname === "/api/bvhub/admin/users" && request.method() === "GET")
       return route.fulfill({
         json: {
-          items: [guest, member],
+          items: [guest, member, blacklisted],
           page: 1,
           perPage: 50,
-          totalItems: 2,
+          totalItems: 3,
           totalPages: 1,
         },
       })
@@ -132,11 +144,12 @@ async function mockAdmin(page: Page, locale = "en") {
     }
     if (url.pathname.startsWith("/api/bvhub/admin/users/")) {
       const id = url.pathname.split("/").at(-1)!
-      return route.fulfill({ json: details(id === guest.id ? guest : member) })
+      detailIds.push(id)
+      return route.fulfill({ json: details(id === guest.id ? guest : id === blacklisted.id ? blacklisted : member) })
     }
     return route.fulfill({ json: { items: [] } })
   })
-  return { createdBodies, forceDeleted }
+  return { createdBodies, forceDeleted, detailIds }
 }
 
 test("admin creates Guest accounts and force deletes unverified accounts", async ({
@@ -224,4 +237,36 @@ test("admin member list remains within the mobile viewport", async ({
       .locator("body")
       .evaluate((element) => element.scrollWidth <= element.clientWidth),
   ).toBe(true)
+})
+
+test("admin filters Blacklist alongside existing groups", async ({ page }) => {
+  const { detailIds } = await mockAdmin(page, "de")
+  await page.setViewportSize({ width: 375, height: 844 })
+  await page.goto("/admin/members")
+  const list = page.locator("div.lg\\:hidden")
+  const row = (name: string) => list.getByRole("button", { name: new RegExp(name) })
+  await expect(row("Restricted Member")).toBeVisible()
+
+  await page.getByTestId("filter-members").click()
+  await page.getByRole("button", { name: "B Blacklist", exact: true }).click()
+  await page.getByRole("button", { name: /Anwenden/ }).click()
+  await expect(row("Restricted Member")).toBeVisible()
+  await expect(row("Pending Guest")).toHaveCount(0)
+  await expect(row("Active Member")).toHaveCount(0)
+  const download = page.waitForEvent("download")
+  await page.getByTestId("export-members").click()
+  expect((await download).suggestedFilename()).toMatch(/^bvhub-members-\d{14}\.xlsx$/)
+  expect(detailIds).toEqual([blacklisted.id])
+
+  await page.getByTestId("filter-members").click()
+  await page.getByRole("button", { name: "g Gast", exact: true }).click()
+  await page.getByRole("button", { name: /Anwenden/ }).click()
+  await expect(row("Restricted Member")).toBeVisible()
+  await expect(row("Pending Guest")).toBeVisible()
+  await expect(row("Active Member")).toBeVisible()
+
+  await page.getByTestId("filter-members").click()
+  await page.getByRole("button", { name: "Alle löschen" }).click()
+  await page.getByRole("button", { name: /Anwenden/ }).click()
+  await expect(page.getByTestId("filter-members")).toHaveAttribute("aria-pressed", "false")
 })
