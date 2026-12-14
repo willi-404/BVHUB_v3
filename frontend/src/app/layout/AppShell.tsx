@@ -203,9 +203,9 @@ function DashboardView({ liveEvents, onOpenCard, profile, onOpenNotifications, u
       <div>
         <div className="flex items-center justify-between mb-3">
           <h2 className="text-sm font-semibold text-[var(--foreground)]">{t("dashboard.upcomingEvents")}</h2>
-          <button className="text-xs text-[var(--primary)] font-medium flex items-center gap-0.5">
+          <Link to={routes.events} className="text-xs text-[var(--primary)] font-medium flex items-center gap-0.5">
             {t("common.seeAll")} <Icon d={icons.chevronRight} size={12} />
-          </button>
+          </Link>
         </div>
         <LiveEventCards events={liveEvents.slice(0, 3)} />
       </div>
