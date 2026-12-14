@@ -52,6 +52,23 @@ async function mockDashboard(page: Page, handler: (route: Route) => Promise<void
   })
 }
 
+test("home upcoming events See all opens the event list even when empty", async ({ page }) => {
+  await mockDashboard(page, async (route) => route.fulfill({ json: completeStatistics }))
+  await page.goto("/home")
+
+  const upcoming = page.getByRole("heading", { name: "Upcoming events", exact: true }).locator("..")
+  const news = page.getByRole("heading", { name: "News", exact: true }).locator("..")
+  await expect(news.getByRole("link", { name: "See all", exact: true })).toHaveAttribute("href", "/news")
+  await upcoming.getByText("See all", { exact: true }).click()
+
+  await expect(page).toHaveURL("/events")
+  await expect(page.getByRole("heading", { name: "Events", exact: true, level: 1 })).toBeVisible()
+  await expect(page.getByText("No upcoming events.", { exact: true })).toBeVisible()
+
+  await page.goBack()
+  await expect(page).toHaveURL("/home")
+})
+
 test("renders four real metrics, a two-series area chart, tooltip, and legend", async ({ page }) => {
   await mockDashboard(page, async (route) => route.fulfill({ json: completeStatistics }))
   await page.goto("/dashboard")
