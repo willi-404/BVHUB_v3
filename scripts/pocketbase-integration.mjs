@@ -685,7 +685,7 @@ const unconfiguredVenue = expectStatus(await request("POST", "/api/bvhub/admin/v
   token: adminLogin.token, body: { name: "WU-05 Unconfigured Venue", address: "No checkout region" },
 }), 201, "admin creates venue without checkout region");
 const unconfiguredEvent = expectStatus(await request("POST", "/api/bvhub/admin/events", {
-  token: adminLogin.token, body: { title: "Unconfigured publish test", description: "", venue: unconfiguredVenue.id, start: "2099-08-01T16:00:00.000Z", end: "2099-08-01T18:00:00.000Z", abmeldefrist: "2099-08-01T15:00:00.000Z", capacity: 5, guestFeeCents: 380, published: false, status: "MEMBERS_ONLY" },
+  token: adminLogin.token, body: { title: "Unconfigured publish test", description: "", venue: unconfiguredVenue.id, start: "2099-08-01T16:00:00.000Z", end: "2099-08-01T18:00:00.000Z", abmeldefrist: "2099-08-01T15:00:00.000Z", openToAllAt: "2099-07-01T12:00:00.000Z", capacity: 5, guestFeeCents: 380, published: false, status: "MEMBERS_ONLY" },
 }), 201, "admin creates unpublished event with unconfigured venue");
 const blockedPublish = await request("PATCH", `/api/bvhub/admin/events/${unconfiguredEvent.id}`, { token: adminLogin.token, body: { published: true } });
 assert.notEqual(blockedPublish.status, 500, "publishing an unconfigured venue never returns 500");
@@ -701,6 +701,7 @@ const eventPayload = {
   start: "2099-07-01T16:00:00.000Z",
   end: "2099-07-01T18:00:00.000Z",
   abmeldefrist: "2099-07-01T15:00:00.000Z",
+  openToAllAt: "2099-06-01T12:00:00.000Z",
   capacity: 25,
   guestFeeCents: 380,
   published: false,
@@ -718,7 +719,41 @@ const validEvent = expectStatus(await request("POST", "/api/bvhub/admin/events",
 }), 201, "admin creates event");
 assert.equal(validEvent.createdBy, admin.id, "event creator is set from authenticated actor");
 assert.equal(validEvent.status, "MEMBERS_ONLY");
+assert.equal(Date.parse(validEvent.openToAllAt), Date.parse(eventPayload.openToAllAt));
 assert.equal(validEvent.guestFeeCents, 380, "event exposes the integer guest fee");
+expectStatus(await request("POST", "/api/bvhub/admin/events", {
+  token: adminLogin.token, body: { ...eventPayload, title: "Missing opening time", openToAllAt: undefined },
+}), 400, "event requires scheduled opening time");
+expectStatus(await request("POST", "/api/bvhub/admin/events", {
+  token: adminLogin.token, body: { ...eventPayload, title: "Opening after start", openToAllAt: eventPayload.start },
+}), 400, "opening time must precede event start");
+const earlyOpenEvent = expectStatus(await request("POST", "/api/bvhub/admin/events", {
+  token: adminLogin.token, body: { ...eventPayload, title: "Early open event" },
+}), 201, "create event for early opening");
+const earlyOpenedEvent = expectStatus(await request("PATCH", `/api/bvhub/admin/events/${earlyOpenEvent.id}`, {
+  token: adminLogin.token, body: { status: "OPEN_TO_ALL" },
+}), 200, "admin opens event early");
+assert.equal(earlyOpenedEvent.openToAllAt, null, "early opening clears the scheduled time");
+const scheduledOpening = expectStatus(await request("POST", "/api/bvhub/admin/events", {
+  token: adminLogin.token,
+  body: { ...eventPayload, title: "Scheduled opening integration", openToAllAt: new Date(Date.now() - 1000).toISOString(), published: true },
+}), 201, "create event with due opening time");
+let openedBySchedule = null;
+for (let attempt = 0; attempt < 130; attempt++) {
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  openedBySchedule = expectStatus(await request("GET", `/api/bvhub/admin/events`, { token: adminLogin.token }), 200, "check scheduled opening");
+  const current = openedBySchedule.items.find((item) => item.id === scheduledOpening.id);
+  if (current?.status === "OPEN_TO_ALL") {
+    openedBySchedule = current;
+    break;
+  }
+  openedBySchedule = null;
+}
+assert.ok(openedBySchedule, "scheduled opening changes the event status");
+assert.ok(openedBySchedule.openToAllAt, "scheduled opening time remains available for event cards");
+const scheduledRegistration = expectStatus(await request("POST", `/api/bvhub/events/${scheduledOpening.id}/registrations`, {
+  token: guestLoginToken, body: { checkoutRegion: "ER", termsVersion: "ER-v1" },
+}), 201, "guest registers after scheduled opening");
 const dashboardBeforePublish = expectStatus(await request("GET", "/api/bvhub/dashboard/statistics", { token: memberLoginToken }), 200, "dashboard before event publish");
 const initialChangelog = expectStatus(await request("GET", `/api/bvhub/admin/events/${validEvent.id}/changelog`, { token: adminLogin.token }), 200, "admin reads event changelog");
 assert.equal(initialChangelog.items.length, 1, "event creation creates one changelog entry");
