@@ -213,9 +213,12 @@ test("event create and edit forms use quarter-hour date-time steps", async ({
   for (const path of ["/admin/events/new", "/admin/events/admin-event-000"]) {
     await page.goto(path)
     const dateTimeInputs = page.locator('input[type="datetime-local"]')
-    await expect(dateTimeInputs).toHaveCount(3)
+    await expect(dateTimeInputs).toHaveCount(4)
     for (const input of await dateTimeInputs.all())
       await expect(input).toHaveAttribute("step", "900")
+    const openToAllAt = page.getByLabel(/^Open to all at/)
+    await expect(openToAllAt).toHaveValue("")
+    await expect(openToAllAt).toHaveJSProperty("required", path === "/admin/events/new")
   }
 })
 

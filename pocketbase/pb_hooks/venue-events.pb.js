@@ -147,6 +147,7 @@ routerAdd(
         "start",
         "end",
         "abmeldefrist",
+        "openToAllAt",
         "capacity",
         "guestFeeCents",
         "published",
@@ -162,7 +163,7 @@ routerAdd(
     if (data.published) record.set("firstPublishedAt", service.nowIso());
     $app.save(record);
     service.appendChangelog($app, record, current, {
-      title: { old: null, new: data.title }, description: { old: null, new: data.description }, venue: { old: null, new: data.venue }, start: { old: null, new: data.start }, end: { old: null, new: data.end }, abmeldefrist: { old: null, new: data.abmeldefrist }, capacity: { old: null, new: data.capacity }, guestFeeCents: { old: null, new: data.guestFeeCents }, status: { old: null, new: data.status }, published: { old: null, new: data.published },
+      title: { old: null, new: data.title }, description: { old: null, new: data.description }, venue: { old: null, new: data.venue }, start: { old: null, new: data.start }, end: { old: null, new: data.end }, abmeldefrist: { old: null, new: data.abmeldefrist }, openToAllAt: { old: null, new: data.openToAllAt }, capacity: { old: null, new: data.capacity }, guestFeeCents: { old: null, new: data.guestFeeCents }, status: { old: null, new: data.status }, published: { old: null, new: data.published },
     }, "CREATED");
     return e.json(201, service.eventDto($app, record));
   },
@@ -183,6 +184,7 @@ routerAdd(
         "start",
         "end",
         "abmeldefrist",
+        "openToAllAt",
         "capacity",
         "guestFeeCents",
         "published",
@@ -205,7 +207,7 @@ routerAdd(
     if (data.published && (!v.getBool("active") || !v.getString("checkoutRegion")))
       throw new ApiError(409, "Aktiver Veranstaltungsort erforderlich", {});
     const changes = {};
-    Object.keys(data).forEach((key) => { const old = key === "venue" ? record.getString(key) : key === "published" ? record.getBool(key) : ["capacity", "guestFeeCents"].includes(key) ? record.getInt(key) : record.getString(key); const equal = ["start", "end", "abmeldefrist"].includes(key) ? Date.parse(old) === Date.parse(data[key]) : old === data[key]; if (!equal) changes[key] = { old, new: data[key] }; });
+    Object.keys(data).forEach((key) => { const old = key === "venue" ? record.getString(key) : key === "published" ? record.getBool(key) : ["capacity", "guestFeeCents"].includes(key) ? record.getInt(key) : record.getString(key); const equal = ["start", "end", "abmeldefrist", "openToAllAt"].includes(key) ? (!old && !data[key]) || Date.parse(old) === Date.parse(data[key]) : old === data[key]; if (!equal) changes[key] = { old, new: data[key] }; });
     const notificationIds = [];
     $app.runInTransaction((txApp) => {
       const txActor = service.userRecord(txApp, e.auth.id);
