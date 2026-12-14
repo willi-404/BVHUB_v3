@@ -20,6 +20,7 @@ export interface EventRecord {
   start: string
   end: string
   abmeldefrist: string
+  openToAllAt?: string | null
   capacity: number
   guestFeeCents: number
   registeredCount: number
@@ -71,6 +72,7 @@ export interface EventInput {
   start: string
   end: string
   abmeldefrist: string
+  openToAllAt: string
   capacity: number
   guestFeeCents: number
   published: boolean

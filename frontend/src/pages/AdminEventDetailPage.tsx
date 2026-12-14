@@ -31,6 +31,7 @@ type Form = {
   start: string
   end: string
   abmeldefrist: string
+  openToAllAt: string
   capacity: number
   guestFee: string
   status: EventStatus
@@ -43,6 +44,7 @@ const empty: Form = {
   start: "",
   end: "",
   abmeldefrist: "",
+  openToAllAt: "",
   capacity: 1,
   guestFee: "3,80",
   status: "MEMBERS_ONLY",
@@ -72,6 +74,7 @@ export default function AdminEventDetailPage() {
         start: formatBerlinDateTimeInput(event.start),
         end: formatBerlinDateTimeInput(event.end),
         abmeldefrist: formatBerlinDateTimeInput(event.abmeldefrist),
+        openToAllAt: event.openToAllAt ? formatBerlinDateTimeInput(event.openToAllAt) : "",
         capacity: event.capacity,
         guestFee: formatEuroInput(event.guestFeeCents),
         status: event.status,
@@ -104,6 +107,7 @@ export default function AdminEventDetailPage() {
           start: berlinDateTimeInputToIso(form.start),
           end: berlinDateTimeInputToIso(form.end),
           abmeldefrist: berlinDateTimeInputToIso(form.abmeldefrist),
+          openToAllAt: form.status === "MEMBERS_ONLY" && form.openToAllAt ? berlinDateTimeInputToIso(form.openToAllAt) : "",
         },
       })
       navigate("/admin/events")
@@ -223,6 +227,11 @@ export default function AdminEventDetailPage() {
               <span className="text-xs text-[var(--muted-foreground)]">
                 {t("admin.events.cancellationDeadlineHint")}
               </span>
+            </label>
+            <label className="grid gap-1 text-sm">
+              {t("admin.events.openToAllAt")}
+              <Input required={form.status === "MEMBERS_ONLY" && Boolean(event.openToAllAt)} type="datetime-local" step={900} value={form.openToAllAt} onChange={(e) => setForm({ ...form, openToAllAt: e.target.value })} className="h-10" />
+              <span className="text-xs text-[var(--muted-foreground)]">{t("admin.events.openToAllAtHint")}</span>
             </label>
             <label className="grid gap-1 text-sm">
               {t("admin.events.capacity")}

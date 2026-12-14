@@ -35,6 +35,7 @@ const emptyEvent = {
   start: "",
   end: "",
   abmeldefrist: "",
+  openToAllAt: "",
   capacity: 1,
   guestFee: "3,80",
   published: false,
@@ -98,6 +99,7 @@ export default function AdminEventsView({ onBack }: { onBack?: () => void }) {
             start: formatBerlinDateTimeInput(event.start),
             end: formatBerlinDateTimeInput(event.end),
             abmeldefrist: formatBerlinDateTimeInput(event.abmeldefrist),
+            openToAllAt: event.openToAllAt ? formatBerlinDateTimeInput(event.openToAllAt) : "",
             capacity: event.capacity,
             guestFee: formatEuroInput(event.guestFeeCents),
             published: event.published,
@@ -134,6 +136,7 @@ export default function AdminEventsView({ onBack }: { onBack?: () => void }) {
           start: berlinDateTimeInputToIso(eventForm.start),
           end: berlinDateTimeInputToIso(eventForm.end),
           abmeldefrist: berlinDateTimeInputToIso(eventForm.abmeldefrist),
+          openToAllAt: eventForm.status === "MEMBERS_ONLY" && eventForm.openToAllAt ? berlinDateTimeInputToIso(eventForm.openToAllAt) : "",
         },
       })
       setEventFormOpen(false)
@@ -673,6 +676,11 @@ function EventPanel({
             {t("admin.events.cancellationDeadline")}
             <Input required type="datetime-local" step={900} value={form.abmeldefrist} max={form.start} onChange={(e) => onChange({ ...form, abmeldefrist: e.target.value })} className="h-10" />
             <span className="text-xs text-[var(--muted-foreground)]">{t("admin.events.cancellationDeadlineHint")}</span>
+          </label>
+          <label className="grid gap-1 text-sm">
+            {t("admin.events.openToAllAt")}
+            <Input required={!editing && form.status === "MEMBERS_ONLY"} type="datetime-local" step={900} value={form.openToAllAt ?? ""} onChange={(e) => onChange({ ...form, openToAllAt: e.target.value })} className="h-10" />
+            <span className="text-xs text-[var(--muted-foreground)]">{t("admin.events.openToAllAtHint")}</span>
           </label>
           <label className="grid gap-1 text-sm">
             {t("admin.events.capacity")}

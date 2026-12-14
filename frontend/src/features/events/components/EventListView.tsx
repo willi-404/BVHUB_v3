@@ -77,6 +77,11 @@ export default function EventListPage() {
                 {formatLocaleDateTime(event.start, locale)} –{" "}
                 {formatLocaleDateTime(event.end, locale)}
               </p>
+              {event.openToAllAt && (
+                <p className="mt-2 text-sm text-[var(--muted-foreground)]">
+                  {t("events.openToAllAt")}: {formatLocaleDateTime(event.openToAllAt, locale)}
+                </p>
+              )}
               <p className="mt-2 break-words text-sm">
                 <span className="font-semibold">{event.venue.name}</span>
                 <br />
